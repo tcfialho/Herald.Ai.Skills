@@ -1,0 +1,4 @@
+interface:
+  display_name: "S2HD - Direção de arte"
+  short_description: "Modernizar sprites preservando a arte autoral do S2HD"
+  default_prompt: "Use $s2hd-art-direction para modernizar este elemento no estilo do meu jogo, revisar duas vezes e validar integrado."

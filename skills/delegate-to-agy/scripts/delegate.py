@@ -218,7 +218,9 @@ def main():
                 stdout=out_f,
                 stderr=err_f,
                 timeout=timeout,
-                shell=(sys.platform == "win32"),
+                # Through cmd.exe the prompt's newlines end the command and "<", ">", "&" become
+                # redirections; only a .cmd/.bat shim needs the shell.
+                shell=(sys.platform == "win32" and agy_bin.lower().endswith((".cmd", ".bat"))),
                 env=child_env,
             )
         rc = proc.returncode

@@ -1,0 +1,390 @@
+{
+  "skill": "deep-code-opt",
+  "rules": [
+    "Nenhuma alteracao de codigo ou build antes de fechar a Fase 1 (backup + SHA-256, harness <= 60 s, A/A + MDE e As-Is).",
+    "Desvios tecnicos inevitaveis exigem skillgate.py request <id> \"<motivo>\" (auto-registrado no relatorio). Aprovacao humana explicita e exigida para 'deploy', 'bolt', 'commit' e 'publish' (push/repositorio).",
+    "O comparador scripts/bench_compare.py produz as medicoes e vereditos (WIN/TIE/REGRESSION/CORRECTNESS_FAIL/INVALID_MEASUREMENT/AMDAHL_SUSPECT) com deltas pareados ABBA/BAAB na mesma unidade (%), limiar ancorado no A/A (MDE) e guardas com sentido e ruido proprios.",
+    "Fase 1 declara em phase1/experiment.json o ganho plausivel (expected_gain_pct); se o MDE do A/A for maior, o gate nao avanca: declarar impossibilidade de medicao e parar.",
+    "Fase 4 segue o ranking real do profiler (Macro/Algoritmo -> Memoria/Alocacoes -> Concorrencia/I/O/SIMD -> Microarquitetura), com teto de 25 hipoteses e parada antecipada por ROI; flags de compilador nunca contam como hipotese de codigo.",
+    "Toda hipotese aponta para o JSON real do bench_compare (bench_json); aceita exige WIN na medicao e na confirmacao (confirm_json). Rejeitadas sao revertidas com diff -u em phase4/patches/; aceitas tambem salvam patch. Havendo >= 2 aceitas, a ablacao final (phase4/ablation.md) e obrigatoria.",
+    "Fase 5 exige revisao por modelo independente (diferente do driver) com VERDICT: APPROVE (bloqueando FIX/BLOCK).",
+    "Fase 6 exige relatorio completo no chat e em phase6/report.md (tabela por etapa com guardas, diff pos-juiz, hipoteses com delta% e motivo, ganho acumulado, flags/config reais).",
+    "Fase 8 suporta 3 saidas validas: deploy atomico (so com aprovacao explicita 'deploy'), entrega local de patch/artefato sem instalar (patch_delivered.md) ou encerramento sem ganho (no_change.md). Commit ('commit') e push ('publish') sao opt-in separados, bloqueados por comando ate o usuario aprovar."
+  ],
+  "forbid_bash": [
+    {
+      "regex": "dkms\\s+(install|add)\\b|make\\s+(-\\S+\\s+)*install\\b|deploy_rollback\\.sh\\s+--deploy|\\bdeploy_\\w+\\.sh\\b|\\badb\\s+install\\b|\\bwrangler\\s+(pages\\s+)?deploy\\b|\\bcargo\\s+install\\b|\\bnpm\\s+(publish\\b|(install|i)\\s+(-g|--global)\\b)|\\bsystemctl\\s+(--user\\s+)?(restart|reload|enable|start)\\b|\\b(cp|mv|install|strip|ln|rsync)\\b[^|;&]*\\s+/(usr/(local/)?(lib|lib64|bin|sbin|libexec)|lib/modules)/[^\\s|;&]*\\s*($|[;&|])",
+      "needs_approval": "deploy",
+      "msg": "instalar/deploy/reiniciar servico no sistema exige aprovacao explicita do usuario ('APROVO_DEPLOY' / 'pode instalar')"
+    },
+    {
+      "regex": "/etc/dkms/[A-Za-z0-9_.-]*\\.conf",
+      "needs_approval": "deploy",
+      "msg": "nao alterar /etc/dkms antes da aprovacao explicita 'deploy'"
+    },
+    {
+      "regex": "\\b(llvm-bolt|perf2bolt|bolt_pipeline\\.sh)\\b",
+      "needs_approval": "bolt",
+      "msg": "BOLT (Fase 7) so roda apos o usuario pedir explicitamente ('APROVO_BOLT' / 'pode rodar o bolt')"
+    },
+    {
+      "regex": "\\bgit(\\s+(-[cC]\\s+\\S+|--(git-dir|work-tree|namespace|exec-path|config-env)\\s+\\S+|-\\S+))*\\s+commit\\b",
+      "needs_approval": "commit",
+      "msg": "commit e opt-in: peca 'skillgate.py request commit \"<o que>\"' e espere o usuario aprovar"
+    },
+    {
+      "regex": "\\bgit(\\s+(-[cC]\\s+\\S+|--(git-dir|work-tree|namespace|exec-path|config-env)\\s+\\S+|-\\S+))*\\s+push\\b|gh_publish\\.sh|\\bgh\\s+repo\\s+(create|fork)\\b",
+      "needs_approval": "publish",
+      "msg": "push/publicacao e opt-in: peca 'skillgate.py request publish \"<remoto/branch>\"' e espere o usuario aprovar"
+    }
+  ],
+  "phases": [
+    {
+      "id": "1",
+      "name": "Alvo, harness, calibracao A/A (MDE) e baseline As-Is",
+      "checklist": [
+        "definir alvo, perfil (profiles/*.md), metrica primaria, guardas, criterio de corretude e ganho plausivel em phase1/experiment.json",
+        "backup pristine + sha256 em phase1/backup_manifest.txt (em checkout limpo sem binario previo, compilar revisao original intacta e permitido)",
+        "harness calibrado <= 60 s de medicao + preflight.py --profile <perfil>",
+        "test_plan.md (PLAN_SHA256) + test_budget_audit.md (mesmo PLAN_SHA256 + VERDICT: LEAN)",
+        "A/A (n_pairs >= 4, bench_secs <= 60, MDE <= expected_gain_pct) e As-Is (bench_secs <= 60) via bench_compare.py"
+      ],
+      "requires": [
+        {
+          "type": "json",
+          "path": "phase1/experiment.json",
+          "key": "profile",
+          "op": "in",
+          "value": [
+            "c-cpp-native",
+            "kernel-daemon",
+            "rust-go",
+            "python-js-jvm"
+          ]
+        },
+        {
+          "type": "json",
+          "path": "phase1/experiment.json",
+          "key": "has_build_step",
+          "op": "in",
+          "value": [
+            true,
+            false
+          ]
+        },
+        {
+          "type": "json",
+          "path": "phase1/experiment.json",
+          "key": "expected_gain_pct",
+          "op": "gt",
+          "value": 0
+        },
+        {
+          "type": "exists",
+          "path": "phase1/backup_manifest.txt",
+          "regex": "[0-9a-f]{64}"
+        },
+        {
+          "type": "exists",
+          "path": "phase1/harness_description.md",
+          "min_lines": 5,
+          "regex": "(?i)60\\s*s"
+        },
+        {
+          "type": "exists",
+          "path": "phase1/test_plan.md",
+          "regex": "PLAN_SHA256:\\s*[0-9a-f]{64}"
+        },
+        {
+          "type": "exists",
+          "path": "phase1/test_budget_audit.md",
+          "regex": "VERDICT:\\s*LEAN"
+        },
+        {
+          "type": "match_hash",
+          "path": "phase1/test_budget_audit.md",
+          "ref_path": "phase1/test_plan.md",
+          "regex": "PLAN_SHA256:\\s*([0-9a-f]{64})"
+        },
+        {
+          "type": "json",
+          "path": "phase1/aa.json",
+          "key": "bench_secs",
+          "op": "le",
+          "value": 60
+        },
+        {
+          "type": "json",
+          "path": "phase1/aa.json",
+          "key": "n_pairs",
+          "op": "ge",
+          "value": 4
+        },
+        {
+          "type": "json_le_ref",
+          "path": "phase1/aa.json",
+          "key": "mde_pct",
+          "ref_path": "phase1/experiment.json",
+          "msg": "MDE maior que o ganho plausivel: declare impossibilidade de medicao e pare",
+          "ref_key": "expected_gain_pct"
+        },
+        {
+          "type": "json",
+          "path": "phase1/asis.json",
+          "key": "bench_secs",
+          "op": "le",
+          "value": 60
+        }
+      ]
+    },
+    {
+      "id": "2",
+      "name": "Build / configuracao base do adaptador",
+      "checklist": [
+        "aplicar configuracao base do perfil ativo (ou N/A quando experiment.json tem has_build_step=false)",
+        "registrar configuracao real em phase2/build_flags.txt",
+        "perfil c-cpp-native: rodar skillgate.py check-flags phase2/build_flags.txt (o gate confere que o resultado e do arquivo atual)"
+      ],
+      "requires": [
+        {
+          "type": "exists",
+          "path": "phase2/build_flags.txt",
+          "min_lines": 1
+        },
+        {
+          "any_of": [
+            {
+              "all_of": [
+                {
+                  "type": "exists",
+                  "path": "phase2/flags_conformance.md",
+                  "regex": "CONFORMANCE: PASS"
+                },
+                {
+                  "type": "sha_ref",
+                  "path": "phase2/flags_conformance.md",
+                  "ref_path": "phase2/build_flags.txt",
+                  "regex": "BUILD_FLAGS_SHA256:\\s*([0-9a-f]{64})"
+                }
+              ]
+            },
+            {
+              "type": "json",
+              "path": "phase1/experiment.json",
+              "key": "has_build_step",
+              "op": "eq",
+              "value": false
+            },
+            {
+              "type": "json",
+              "path": "phase1/experiment.json",
+              "key": "profile",
+              "op": "ne",
+              "value": "c-cpp-native"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "3",
+      "name": "Confronto inicial As-Is vs Base (adocao condicional ou N/A em runtime interpretado)",
+      "checklist": [
+        "bench_compare.py com --aa-json phase1/aa.json (N/A so quando experiment.json tem has_build_step=false)",
+        "bench_secs <= 60 e module_reloads <= 1",
+        "adotar Base apenas se vencer ou empatar sem regressao"
+      ],
+      "requires": [
+        {
+          "any_of": [
+            {
+              "all_of": [
+                {
+                  "type": "json",
+                  "path": "phase3/base_vs_asis.json",
+                  "key": "bench_secs",
+                  "op": "le",
+                  "value": 60
+                },
+                {
+                  "type": "json",
+                  "path": "phase3/base_vs_asis.json",
+                  "key": "module_reloads",
+                  "op": "le",
+                  "value": 1,
+                  "or_approval": "reloads"
+                },
+                {
+                  "type": "exists",
+                  "path": "phase3/base_vs_asis.md",
+                  "min_lines": 4,
+                  "regex": "(?i)delta|Δ"
+                },
+                {
+                  "type": "json",
+                  "path": "phase3/base_vs_asis.json",
+                  "key": "verdict",
+                  "op": "in",
+                  "value": [
+                    "WIN",
+                    "TIE",
+                    "REGRESSION"
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "json",
+              "path": "phase1/experiment.json",
+              "key": "has_build_step",
+              "op": "eq",
+              "value": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "4",
+      "name": "Profiling e rodadas de codigo orientadas por evidencia + ablacao",
+      "checklist": [
+        "passo zero: profile_top.txt gerado pelo profiler do perfil ativo",
+        "snapshot via hyp_snapshot.sh antes de cada hipotese; hyp-add com bench_json (e confirm_json se aceita) apontando para o JSON do bench_compare",
+        "reverter rejeitadas salvando diff isolado em phase4/patches/<ID>.patch (verificado pelo gate)",
+        "ablacao final obrigatoria em phase4/ablation.md quando >= 2 hipoteses aceitas"
+      ],
+      "requires": [
+        {
+          "type": "exists",
+          "path": "phase4/profile_top.txt",
+          "min_lines": 5
+        },
+        {
+          "type": "jsonl",
+          "path": "phase4/hypotheses.jsonl",
+          "min_count": 1,
+          "required_keys": [
+            "id",
+            "kind",
+            "target",
+            "bottleneck",
+            "profile_share_pct",
+            "evidence",
+            "intervention",
+            "bench_json",
+            "delta_pct",
+            "decision",
+            "reason"
+          ],
+          "forbid_regex": {
+            "kind": "(?i)flag"
+          },
+          "require_patch_dir": "phase4/patches",
+          "require_ablation_path": "phase4/ablation.md",
+          "ablation_min_accepted": 2,
+          "measurement_keys": [
+            "bench_json"
+          ],
+          "accepted_extra_keys": [
+            "confirm_json"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "5",
+      "name": "Revisao critica independente (modelo diferente do driver)",
+      "checklist": [
+        "submeter diff + metodologia (+ ablation.md se >= 2 aceitas) a modelo independente",
+        "phase5/review.md com VERDICT: APPROVE ou APPROVE_WITH_NOTES e BLOCKERS: 0 (FIX/BLOCK bloqueiam)"
+      ],
+      "requires": [
+        {
+          "type": "exists",
+          "path": "phase5/review.md",
+          "min_lines": 6,
+          "regex": "VERDICT:\\s*(APPROVE|APPROVE_WITH_NOTES)\\b",
+          "forbid_regex": "BLOCKERS:\\s*[1-9]"
+        }
+      ]
+    },
+    {
+      "id": "6",
+      "name": "Relatorio consolidado no chat e decisao do usuario",
+      "checklist": [
+        "phase6/report.md seguindo references/report-template.md",
+        "relatorio completo NO CHAT: tabela por etapa com guardas, diff pos-juiz, hipoteses com delta% e motivo, ganho acumulado, flags/config reais",
+        "perguntar ao usuario: deploy / entregar patch / BOLT (opcional) / encerrar"
+      ],
+      "requires": [
+        {
+          "type": "exists",
+          "path": "phase6/report.md",
+          "min_lines": 20,
+          "all_regex": [
+            "Rodada 1",
+            "VERDICT",
+            "(?i)acumulad",
+            "(?i)juiz|judge",
+            "(?i)motivo|racional"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "7",
+      "name": "(Opcional) Otimizacao extrema do adaptador (ex.: LLVM BOLT)",
+      "optional_unless_approval": "bolt",
+      "checklist": [
+        "executada somente se o usuario aprovar explicitamente 'bolt'",
+        "seguir profiles/c-cpp-native.md + bolt-workout-audit.md"
+      ],
+      "requires": [
+        {
+          "type": "exists",
+          "path": "phase7/bolt_report.md",
+          "min_lines": 5
+        }
+      ]
+    },
+    {
+      "id": "8",
+      "name": "Entrega segura (deploy / patch local / sem mudanca) e limpeza",
+      "checklist": [
+        "saida A: deploy atomico (aprovacao explicita 'deploy') + phase8/deploy_log.md (sha256, sem re-benchmark)",
+        "saida B: patch/artefato entregue sem instalar (phase8/patch_delivered.md)",
+        "saida C: encerramento sem ganho (phase8/no_change.md)",
+        "limpar arquivos temporarios de perfil (*.perf.data, *.fdata, *.profdata)"
+      ],
+      "requires": [
+        {
+          "any_of": [
+            {
+              "all_of": [
+                {
+                  "type": "approval",
+                  "id": "deploy"
+                },
+                {
+                  "type": "exists",
+                  "path": "phase8/deploy_log.md",
+                  "min_lines": 3
+                }
+              ]
+            },
+            {
+              "type": "exists",
+              "path": "phase8/patch_delivered.md",
+              "min_lines": 3
+            },
+            {
+              "type": "exists",
+              "path": "phase8/no_change.md",
+              "min_lines": 2
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

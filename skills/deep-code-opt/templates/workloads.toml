@@ -1,0 +1,33 @@
+# Template Generico de Cargas de Trabalho (deep-code-opt)
+# Agnostico de linguagem; adapte conforme o perfil ativo em profiles/
+
+[target]
+name = "<nome-do-alvo>"
+profile = "<c-cpp-native|kernel-daemon|rust-go|python-js-jvm>"
+primary_metric = "latency_ms" # ou throughput_ops_s
+direction = "lower"           # lower (latencia) ou higher (throughput)
+correctness = "bitexact"      # bitexact (sha256) ou tolerance:<valor>
+backup_path = "phase1/backup/"
+
+[environment]
+# Limiar termico oficial (SSOT: references/stats-protocol.md)
+max_temp_celsius = 75
+# Orcamento maximo de medicao por bateria em segundos
+max_seconds = 60
+# Ciclos ABBA/BAAB (cada ciclo = 2 pares; minimo 2 ciclos = 4 pares)
+rounds = 4
+warmup = 1
+
+[[workload]]
+id = 1
+name = "Cenario Principal (Hot Path)"
+cmd = "<comando_do_harness_1>"
+split = "train"
+guards = ["p95_ms", "rss_mb"]
+
+[[workload]]
+id = 2
+name = "Cenario Secundario / Holdout"
+cmd = "<comando_do_harness_2>"
+split = "holdout"
+guards = ["p95_ms", "rss_mb"]

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Start or inspect a Codex-supervised refinement campaign from the installed skill."""
+"""Start or inspect a supervised refinement campaign (Codex, Claude or custom argv worker) from the installed skill."""
 
 import argparse
 from contextlib import contextmanager
@@ -229,7 +229,7 @@ def main(argv=None):
     launch.add_argument('--evidence-kind', choices=('visual', 'generic'), default='generic')
     launch.add_argument('--state-dir', type=Path)
     launch.add_argument('--codex-bin', default='codex')
-    launch.add_argument('--harness', choices=('auto','codex','claude','command'), default='codex')
+    launch.add_argument('--harness', choices=('auto','codex','claude','command'), default='auto')
     launch.add_argument('--agent-bin')
     launch.add_argument('--agent-command', help='JSON argv command for AGY/another provider')
     launch.add_argument('--evaluation-contract', type=Path)

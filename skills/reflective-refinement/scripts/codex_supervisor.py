@@ -36,12 +36,8 @@ def read_state(directory):
 
 
 def process_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    if not loop_guard.pid_alive(pid):
         return False
-    except PermissionError:
-        return True
     status = Path(f'/proc/{pid}/stat')
     if status.is_file():
         try:
@@ -481,7 +477,7 @@ def main(argv=None):
     p.add_argument('--evidence-kind', choices=('generic', 'visual'), default='generic')
     p.add_argument('--state-dir', type=Path, help='default WORKSPACE/.refinement/loop-contract')
     p.add_argument('--codex-bin', default='codex', help='backwards-compatible Codex executable')
-    p.add_argument('--harness', choices=('auto','codex','claude','command'), default='codex')
+    p.add_argument('--harness', choices=('auto','codex','claude','command'), default='auto')
     p.add_argument('--agent-bin', help='override executable for selected provider')
     p.add_argument('--agent-command', help='JSON argv array for AGY or other command adapter')
     p.add_argument('--evaluation-contract', type=Path, help='frozen outcome contract JSON in the workspace')

@@ -21,6 +21,31 @@ class GuardError(Exception):
     pass
 
 
+def pid_alive(pid):
+    """True while process `pid` exists. On Windows os.kill(pid, 0) would terminate it, so ask the OS instead."""
+    if os.name == 'nt':
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok) and code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
 @contextmanager
 def ledger_lock(state_dir):
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -35,9 +60,7 @@ def ledger_lock(state_dir):
                 pid = int(path.read_text())
                 if pid <= 0:
                     raise GuardError(f'invalid update lock: {path}')
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
+                if not pid_alive(pid):
                     if path.stat().st_ino == stamp.st_ino:
                         path.unlink()
                     continue

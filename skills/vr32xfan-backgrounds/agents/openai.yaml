@@ -1,0 +1,4 @@
+interface:
+  display_name: "Fundos HD do VR32X Fan"
+  short_description: "Refaz fundos com IA e preserva composição e cortes"
+  default_prompt: "Use $vr32xfan-backgrounds para refazer este fundo com IA seguindo a técnica da V3 aprovada."

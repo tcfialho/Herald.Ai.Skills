@@ -1,55 +1,18 @@
 #!/usr/bin/env python3
-"""git-commit-tool: agent-native semantic commit orchestrator.
+"""Deterministic git commit orchestrator used by the git-commit skill.
 
-Subcommands:
-  preflight          Check repo validity, ongoing ops, empty repo, clean tree,
-                     and report author identity + remote info.
-  prepare            Preflight + collect (no diffs by default) + auto plan +
-                     validate in one invocation (preferred agent entry).
-  collect            Stage everything, create a per-invocation OS temp dir, and
-                     return its path alongside staged files + truncated diffs.
-  validate           Validate <temp-dir>/commit-plan.json against staged files.
-  execute            Commit groups atomically with synchronized timestamps.
-                     Use --yes-plan after prepare/collect to commit from
-                     staging-manifest.json without re-reading the index.
-  push               Push a branch to a remote (never uses --no-verify).
-  cleanup            Remove a temp dir returned by `collect`. Idempotent.
-  set-author         Set local repo user.name / user.email.
-  create-branch      Validate name, refuse if exists, then `git checkout -b`.
-  unstage            `git rm --cached` for the given paths. The agent owns
-                     `.gitignore` editing; this only does the git op.
+The default flow is:
+    prepare -> plan-update (optional/repeatable) -> validate -> approve -> execute
+    -> push (optional) -> cleanup
 
-Contract:
-  `collect` creates a fresh temp dir via tempfile.mkdtemp() in the OS
-  temp area (never inside the user's repo) and returns its path in the
-  stdout JSON as `temp_dir`. The agent writes the plan into
-  <temp_dir>/commit-plan.json and passes `--temp-dir <path>` to
-  `validate` and `execute`. On `execute --confirm` (success OR failure
-  inside the commit loop) the tool wipes the temp dir before writing
-  the final stdout payload. Dry runs preserve the temp dir.
-  `preflight` and `execute`'s success payload both include `author`
-  and `remote_info` so the agent can display identity and offer push.
-
-Commit message policy:
-  Scope (`feat(scope):`) is intentionally rejected by the validator.
-  Only `<type>[!]: <description>` is accepted.
-
-Output channels:
-  stdout  JSON payload (final response; single line).
-  stderr  JSONL events (not persisted to disk). debug/info are suppressed
-          unless COMMIT_TOOL_VERBOSE=1; warn/error are always emitted.
-
-Exit codes:
-  0   Success.
-  2   Invalid CLI arguments (argparse default).
-  10  Not a git repository.
-  11  Merge/rebase/cherry-pick/revert in progress.
-  12  Working tree clean (informational, not a hard error).
-  20  Plan validation failed.
-  30  Commit failed during execute; rollback performed.
-  31  Rollback failed; manual intervention required.
-  40  Hook blocked the commit.
-  50  Push failed (network, rejection, auth, upstream missing, etc.).
+Key guarantees:
+- `prepare` still stages all changes with `git add -A` by default.
+- Approval binds to an immutable snapshot of HEAD + the Git index + plan hash.
+- `execute` commits from the frozen index, never from later working-tree content.
+- Temp cleanup only removes session directories created by this tool.
+- Session state transitions are explicit and validated.
+- JSON files are written atomically.
+- Git filename parsing uses NUL-delimited output.
 """
 
 from __future__ import annotations
@@ -63,18 +26,37 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 # ---------------------------------------------------------------------------
-# Constants
+# Constants / stable codes
 # ---------------------------------------------------------------------------
 
 TEMP_DIR_PREFIX = "git-commit-"
 PLAN_FILENAME = "commit-plan.json"
 MANIFEST_FILENAME = "staging-manifest.json"
+SESSION_FILENAME = "session-state.json"
+SNAPSHOT_INDEX_FILENAME = "snapshot.index"
 DIFFS_SUBDIR = "diffs"
+SESSION_MAGIC = "git-commit-session"
+SESSION_VERSION = 2
+MANIFEST_VERSION = 2
+
+STATE_PREPARED = "prepared"
+STATE_APPROVED = "approved"
+STATE_EXECUTED = "executed"
+STATE_PUSHED = "pushed"
+STATE_FAILED = "failed"
+VALID_STATES = {
+    STATE_PREPARED,
+    STATE_APPROVED,
+    STATE_EXECUTED,
+    STATE_PUSHED,
+    STATE_FAILED,
+}
 
 ALLOWED_TYPES_DEFAULT: tuple[str, ...] = (
     "feat", "fix", "docs", "style", "refactor", "perf",
@@ -90,6 +72,10 @@ EXIT_NOT_A_REPO = 10
 EXIT_OP_IN_PROGRESS = 11
 EXIT_WORKING_TREE_CLEAN = 12
 EXIT_PLAN_INVALID = 20
+EXIT_STALE = 21
+EXIT_INVALID_STATE = 22
+EXIT_UNMANAGED_TEMP = 23
+EXIT_SNAPSHOT_ERROR = 24
 EXIT_COMMIT_FAILED = 30
 EXIT_ROLLBACK_FAILED = 31
 EXIT_HOOK_BLOCKED = 40
@@ -98,23 +84,43 @@ EXIT_BRANCH_INVALID = 60
 EXIT_BRANCH_EXISTS = 61
 EXIT_CHECKOUT_FAILED = 62
 
+CODE_UNMANAGED_TEMP_DIR = "UNMANAGED_TEMP_DIR"
+CODE_SESSION_MISSING = "SESSION_MISSING"
+CODE_SESSION_INVALID = "SESSION_INVALID"
+CODE_INVALID_STATE = "INVALID_STATE"
+CODE_STALE_HEAD = "STALE_HEAD"
+CODE_STALE_INDEX = "STALE_INDEX"
+CODE_STALE_PLAN = "STALE_PLAN"
+CODE_SNAPSHOT_MISSING = "SNAPSHOT_MISSING"
+CODE_SNAPSHOT_INVALID = "SNAPSHOT_INVALID"
+CODE_COMMIT_CONTENT_MISMATCH = "COMMIT_CONTENT_MISMATCH"
+CODE_PLAN_INVALID = "INVALID_PLAN"
 
 # ---------------------------------------------------------------------------
-# Output helpers (strict separation: stdout = result, stderr = diagnostics)
+# Output helpers
 # ---------------------------------------------------------------------------
-
-def emit_result(payload: dict) -> None:
-    """Write the final structured response to stdout as a single JSON line."""
-    json.dump(payload, sys.stdout, ensure_ascii=False, separators=(",", ":"))
-    sys.stdout.write("\n")
-    sys.stdout.flush()
-
 
 VERBOSE_EVENTS = os.environ.get("COMMIT_TOOL_VERBOSE", "").lower() not in ("", "0", "false")
 
 
+def emit_result(payload: dict[str, Any]) -> None:
+    # ensure_ascii=True safely serializes unusual filenames represented with
+    # Python surrogate escapes while remaining valid JSON.
+    json.dump(payload, sys.stdout, ensure_ascii=True, separators=(",", ":"))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
+def emit_for_args(
+    args: argparse.Namespace,
+    compact: dict[str, Any],
+    verbose: Optional[dict[str, Any]] = None,
+) -> None:
+    """Emit token-efficient output unless --verbose-result was requested."""
+    emit_result(verbose if getattr(args, "verbose_result", False) and verbose is not None else compact)
+
+
 def emit_event(level: str, event: str, **fields: Any) -> None:
-    """Write a JSONL event to stderr. debug/info only with COMMIT_TOOL_VERBOSE=1."""
     if level in ("debug", "info") and not VERBOSE_EVENTS:
         return
     record: dict[str, Any] = {
@@ -123,13 +129,24 @@ def emit_event(level: str, event: str, **fields: Any) -> None:
         "event": event,
     }
     record.update(fields)
-    sys.stderr.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stderr.write(json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n")
     sys.stderr.flush()
 
 
+def _error(code: str, message: str, **fields: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {"status": "error", "code": code, "message": message}
+    payload.update(fields)
+    return payload
+
+
 # ---------------------------------------------------------------------------
-# Temp-dir helpers
+# Generic filesystem helpers
 # ---------------------------------------------------------------------------
+
+
+def _as_posix(path: Path) -> str:
+    return str(path).replace("\\", "/")
+
 
 def _plan_path(temp_dir: Path) -> Path:
     return temp_dir / PLAN_FILENAME
@@ -139,70 +156,139 @@ def _manifest_path(temp_dir: Path) -> Path:
     return temp_dir / MANIFEST_FILENAME
 
 
+def _session_path(temp_dir: Path) -> Path:
+    return temp_dir / SESSION_FILENAME
+
+
+def _snapshot_index_path(temp_dir: Path) -> Path:
+    return temp_dir / SNAPSHOT_INDEX_FILENAME
+
+
 def _diffs_dir(temp_dir: Path) -> Path:
     return temp_dir / DIFFS_SUBDIR
 
 
-def _cleanup_temp_dir(temp_dir: Path) -> bool:
-    """Best-effort removal of a temp dir. Returns True if fully cleaned."""
-    if not temp_dir.exists():
-        return True
-    shutil.rmtree(temp_dir, ignore_errors=True)
-    if temp_dir.exists():
-        emit_event("warn", "cleanup.partial", path=str(temp_dir).replace("\\", "/"))
-        return False
-    return True
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
-def _as_posix(path: Path) -> str:
-    return str(path).replace("\\", "/")
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=True, indent=2) + "\n")
+
+
+def _atomic_copy(src: Path, dst: Path) -> None:
+    _atomic_write_bytes(dst, src.read_bytes())
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _short_hash(path: str) -> str:
+    return hashlib.sha1(path.encode("utf-8", "surrogateescape")).hexdigest()[:12]
 
 
 # ---------------------------------------------------------------------------
-# Git subprocess wrapper (always argv list, never shell-interpolated)
+# Git wrapper / repository identity
 # ---------------------------------------------------------------------------
+
 
 def run_git(
     args: Sequence[str],
     *,
+    input_text: Optional[str] = None,
     env: Optional[dict[str, str]] = None,
     check: bool = True,
-) -> subprocess.CompletedProcess:
-    """Run a git command. Captures stdout/stderr as text. Never uses shell."""
+) -> subprocess.CompletedProcess[str]:
     full_env = os.environ.copy()
+    full_env.setdefault("LC_ALL", "C")
     if env:
         full_env.update(env)
     emit_event("debug", "git.run", argv=["git", *args])
     result = subprocess.run(
         ["git", *args],
+        input=input_text,
         env=full_env,
         capture_output=True,
         text=True,
         encoding="utf-8",
-        errors="replace",
+        errors="surrogateescape",
         check=False,
     )
     if check and result.returncode != 0:
         emit_event(
-            "error",
-            "git.failed",
-            argv=["git", *args],
-            exit_code=result.returncode,
-            stderr=(result.stderr or "").strip(),
+            "error", "git.failed", argv=["git", *args],
+            exit_code=result.returncode, stderr=(result.stderr or "").strip(),
         )
         raise subprocess.CalledProcessError(
-            result.returncode, ["git", *args],
-            output=result.stdout, stderr=result.stderr,
+            result.returncode, ["git", *args], output=result.stdout, stderr=result.stderr,
         )
     return result
 
 
-# ---------------------------------------------------------------------------
-# Author / branch / remote introspection
-# ---------------------------------------------------------------------------
+def _repo_identity() -> tuple[Optional[dict[str, str]], Optional[dict[str, Any]]]:
+    top = run_git(["rev-parse", "--show-toplevel"], check=False)
+    if top.returncode != 0:
+        return None, _error("NOT_A_REPO", "Current directory is not a git working repository.")
+    git_dir_res = run_git(["rev-parse", "--absolute-git-dir"], check=False)
+    common_res = run_git(["rev-parse", "--git-common-dir"], check=False)
+    if git_dir_res.returncode != 0 or common_res.returncode != 0:
+        return None, _error("REPO_IDENTITY_FAILED", "Could not resolve repository identity.")
+    root = Path(top.stdout.strip()).resolve()
+    git_dir = Path(git_dir_res.stdout.strip()).resolve()
+    common_raw = Path(common_res.stdout.strip())
+    common = (root / common_raw).resolve() if not common_raw.is_absolute() else common_raw.resolve()
+    return {
+        "repo_root": _as_posix(root),
+        "git_dir": _as_posix(git_dir),
+        "git_common_dir": _as_posix(common),
+    }, None
 
-def _get_author() -> Optional[dict]:
-    """Return {"name", "email"} from git config. None if both are unset."""
+
+def _current_head() -> tuple[Optional[str], bool]:
+    res = run_git(["rev-parse", "HEAD"], check=False)
+    return (res.stdout.strip(), False) if res.returncode == 0 else (None, True)
+
+
+def _current_branch() -> Optional[str]:
+    res = run_git(["rev-parse", "--abbrev-ref", "HEAD"], check=False)
+    if res.returncode != 0:
+        return None
+    value = res.stdout.strip()
+    return value if value and value != "HEAD" else None
+
+
+def _get_author() -> Optional[dict[str, Optional[str]]]:
     name = run_git(["config", "user.name"], check=False).stdout.strip() or None
     email = run_git(["config", "user.email"], check=False).stdout.strip() or None
     if name is None and email is None:
@@ -210,59 +296,28 @@ def _get_author() -> Optional[dict]:
     return {"name": name, "email": email}
 
 
-def _current_branch() -> Optional[str]:
-    """Return the current branch name, or None if detached/empty repo."""
-    result = run_git(["rev-parse", "--abbrev-ref", "HEAD"], check=False)
-    if result.returncode != 0:
-        return None
-    value = result.stdout.strip()
-    return value if value and value != "HEAD" else None
-
-
-def _get_remote_info(branch: Optional[str], is_empty: bool) -> dict:
-    """Collect remote/upstream/ahead-behind info for the current branch.
-
-    Always returns a dict; `has_remote` is False when `git remote` is empty.
-    `has_upstream` is only True when the current branch has a configured
-    upstream. `ahead`/`behind` are filled when available.
-    """
+def _get_remote_info(branch: Optional[str], is_empty: bool) -> dict[str, Any]:
     remotes_raw = run_git(["remote"], check=False).stdout
     remote_names = [r for r in remotes_raw.splitlines() if r.strip()]
-
     if not remote_names:
         return {"has_remote": False, "remotes": []}
-
-    # Names only — URLs may embed credentials and the agent never needs them.
-    remotes = [{"name": name} for name in remote_names]
-
     info: dict[str, Any] = {
         "has_remote": True,
-        "remotes": remotes,
+        "remotes": [{"name": name} for name in remote_names],
         "has_upstream": False,
     }
-
     if branch is None or is_empty:
         return info
-
-    upstream_res = run_git(
-        ["rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"],
-        check=False,
-    )
+    upstream_res = run_git(["rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}"], check=False)
     if upstream_res.returncode != 0:
         return info
-
     upstream = upstream_res.stdout.strip()
     if not upstream:
         return info
-
     info["has_upstream"] = True
     info["upstream"] = upstream
     info["upstream_remote"] = upstream.split("/", 1)[0] if "/" in upstream else None
-
-    ab_res = run_git(
-        ["rev-list", "--left-right", "--count", f"{upstream}...HEAD"],
-        check=False,
-    )
+    ab_res = run_git(["rev-list", "--left-right", "--count", f"{upstream}...HEAD"], check=False)
     if ab_res.returncode == 0:
         parts = ab_res.stdout.strip().split()
         if len(parts) == 2:
@@ -271,42 +326,278 @@ def _get_remote_info(branch: Optional[str], is_empty: bool) -> dict:
                 info["ahead"] = int(parts[1])
             except ValueError:
                 pass
-
     return info
 
 
-# ---------------------------------------------------------------------------
-# Regex factory for commit messages
-# ---------------------------------------------------------------------------
+def _index_path() -> Optional[Path]:
+    res = run_git(["rev-parse", "--git-path", "index"], check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    p = Path(res.stdout.strip())
+    return p.resolve() if p.is_absolute() else (Path.cwd() / p).resolve()
 
-def build_commit_regex(
-    allowed_types: Sequence[str],
-    max_length: int,
-) -> re.Pattern[str]:
-    """Build commit-message regex: <type>[!]: <desc>. Scope is intentionally
-    rejected — this skill enforces unscoped Conventional Commits by policy.
-    """
-    types_alt = "|".join(re.escape(t) for t in allowed_types)
-    pattern = (
-        rf"^(?:{types_alt})"
-        r"!?"
-        rf": .{{1,{max_length}}}$"
-    )
-    return re.compile(pattern)
+
+def _index_tree_oid(env: Optional[dict[str, str]] = None) -> tuple[Optional[str], Optional[str]]:
+    res = run_git(["write-tree"], env=env, check=False)
+    if res.returncode != 0:
+        return None, (res.stderr or "").strip()
+    return res.stdout.strip(), None
 
 
 # ---------------------------------------------------------------------------
-# preflight
+# Managed session / safe cleanup
 # ---------------------------------------------------------------------------
+
+
+def _new_session(temp_dir: Path, repo: dict[str, str], head: Optional[str], index_tree: str) -> dict[str, Any]:
+    session = {
+        "magic": SESSION_MAGIC,
+        "version": SESSION_VERSION,
+        "session_id": str(uuid.uuid4()),
+        "temp_dir": _as_posix(temp_dir.resolve()),
+        "repo": repo,
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "state": STATE_PREPARED,
+        "head_oid": head,
+        "index_tree_oid": index_tree,
+        "plan_revision": 0,
+        "plan_sha256": None,
+        "approved_plan_sha256": None,
+        "executed_commits": [],
+        "head_after": None,
+    }
+    _atomic_write_json(_session_path(temp_dir), session)
+    return session
+
+
+def _save_session(temp_dir: Path, session: dict[str, Any]) -> None:
+    session["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _atomic_write_json(_session_path(temp_dir), session)
+
+
+def _is_temp_location(temp_dir: Path) -> bool:
+    try:
+        resolved = temp_dir.resolve()
+        root = Path(tempfile.gettempdir()).resolve()
+        return resolved.parent == root and resolved.name.startswith(TEMP_DIR_PREFIX)
+    except OSError:
+        return False
+
+
+def _load_managed_session(
+    temp_dir: Path,
+    *,
+    require_repo_match: bool = True,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+    if not temp_dir.exists() or not temp_dir.is_dir():
+        return None, _error(CODE_SESSION_MISSING, "Session directory does not exist.", path=_as_posix(temp_dir))
+    if not _is_temp_location(temp_dir):
+        return None, _error(
+            CODE_UNMANAGED_TEMP_DIR,
+            "Refusing a temp directory outside the tool-managed OS temp location.",
+            path=_as_posix(temp_dir),
+        )
+    state_path = _session_path(temp_dir)
+    if not state_path.exists():
+        return None, _error(
+            CODE_UNMANAGED_TEMP_DIR,
+            "Refusing a directory that does not contain a git-commit session marker.",
+            path=_as_posix(temp_dir),
+        )
+    try:
+        session = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, _error(CODE_SESSION_INVALID, "Session state is unreadable or invalid JSON.", detail=str(exc))
+    if (
+        not isinstance(session, dict)
+        or session.get("magic") != SESSION_MAGIC
+        or session.get("version") != SESSION_VERSION
+        or session.get("state") not in VALID_STATES
+        or session.get("temp_dir") != _as_posix(temp_dir.resolve())
+    ):
+        return None, _error(CODE_SESSION_INVALID, "Session marker/schema validation failed.")
+    if require_repo_match:
+        repo, repo_err = _repo_identity()
+        if repo_err is not None or repo != session.get("repo"):
+            return None, _error(
+                CODE_UNMANAGED_TEMP_DIR,
+                "Session belongs to a different repository.",
+                session_repo=session.get("repo"), current_repo=repo,
+            )
+    return session, None
+
+
+def _require_state(session: dict[str, Any], allowed: Sequence[str]) -> Optional[dict[str, Any]]:
+    if session.get("state") not in allowed:
+        return _error(
+            CODE_INVALID_STATE,
+            f"Session state `{session.get('state')}` does not allow this operation.",
+            state=session.get("state"), allowed=list(allowed),
+        )
+    return None
+
+
+def _cleanup_temp_dir(temp_dir: Path) -> tuple[bool, Optional[dict[str, Any]]]:
+    if not temp_dir.exists():
+        return True, None
+    _, err = _load_managed_session(temp_dir, require_repo_match=True)
+    if err is not None:
+        return False, err
+    try:
+        shutil.rmtree(temp_dir)
+    except OSError as exc:
+        return False, _error("CLEANUP_FAILED", "Could not remove managed session directory.", detail=str(exc))
+    return (not temp_dir.exists()), None
+
+
+# ---------------------------------------------------------------------------
+# NUL-safe staged/index parsing
+# ---------------------------------------------------------------------------
+
+
+def _parse_name_status_z(raw: str) -> list[dict[str, str]]:
+    tokens = raw.split("\0")
+    if tokens and tokens[-1] == "":
+        tokens.pop()
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        status_raw = tokens[i]
+        i += 1
+        if not status_raw:
+            continue
+        status = status_raw[0]
+        if status in {"R", "C"}:
+            if i + 1 >= len(tokens):
+                break
+            old_path, new_path = tokens[i], tokens[i + 1]
+            i += 2
+            if new_path in seen:
+                continue
+            seen.add(new_path)
+            entries.append({"status": status, "path": new_path, "old_path": old_path})
+        elif status in {"A", "M", "D", "T", "U"}:
+            if i >= len(tokens):
+                break
+            path = tokens[i]
+            i += 1
+            if path in seen:
+                continue
+            seen.add(path)
+            entries.append({"status": status, "path": path})
+        else:
+            # Unknown status: consume one path when present, return it so the
+            # validator can reject/diagnose rather than silently drop it.
+            if i < len(tokens):
+                path = tokens[i]
+                i += 1
+                if path not in seen:
+                    seen.add(path)
+                    entries.append({"status": status, "path": path})
+    return entries
+
+
+def _staged_entries_from_git(env: Optional[dict[str, str]] = None) -> list[dict[str, str]]:
+    res = run_git(["diff", "--cached", "--name-status", "-z", "--find-renames=50"], env=env)
+    return _parse_name_status_z(res.stdout)
+
+
+def _parse_numstat_totals_z(raw: str) -> tuple[int, int]:
+    added = 0
+    removed = 0
+    for token in raw.split("\0"):
+        if token.count("\t") < 2:
+            continue
+        a, r, _rest = token.split("\t", 2)
+        if a == "-" or r == "-":
+            continue
+        try:
+            added += int(a)
+            removed += int(r)
+        except ValueError:
+            continue
+    return added, removed
+
+
+def _commit_paths_for_entry(entry: dict[str, Any]) -> list[str]:
+    if isinstance(entry.get("commit_paths"), list):
+        return [str(p) for p in entry["commit_paths"]]
+    if entry.get("status") in {"R", "C"} and entry.get("old_path"):
+        return [str(entry["old_path"]), str(entry["path"])]
+    return [str(entry["path"])]
+
+
+def _all_staged_paths(entries: list[dict[str, Any]]) -> set[str]:
+    out: set[str] = set()
+    for entry in entries:
+        out.update(_commit_paths_for_entry(entry))
+    return out
+
+
+def _canonical_staged_paths(entries: list[dict[str, Any]]) -> set[str]:
+    return {str(e["path"]) for e in entries}
+
+
+def _expand_commit_paths(files: Sequence[str], entries: list[dict[str, Any]]) -> list[str]:
+    by_any: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        by_any[str(entry["path"])] = entry
+        if entry.get("old_path"):
+            by_any[str(entry["old_path"])] = entry
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for p in files:
+        entry = by_any.get(p)
+        for candidate in _commit_paths_for_entry(entry) if entry else [p]:
+            if candidate not in seen:
+                seen.add(candidate)
+                ordered.append(candidate)
+    return ordered
+
+
+def _snapshot_index_records(snapshot_env: dict[str, str]) -> dict[str, tuple[str, str]]:
+    res = run_git(["ls-files", "--stage", "-z"], env=snapshot_env, check=False)
+    if res.returncode != 0 or not res.stdout:
+        return {}
+    records: dict[str, tuple[str, str]] = {}
+    for entry in res.stdout.split("\0"):
+        if not entry:
+            continue
+        meta, sep, actual_path = entry.partition("\t")
+        if not sep:
+            continue
+        parts = meta.split(" ")
+        if len(parts) == 3 and parts[2] == "0":
+            records[actual_path] = (parts[0], parts[1])
+    return records
+
+
+def _snapshot_index_record(path: str, snapshot_env: dict[str, str]) -> Optional[tuple[str, str, str]]:
+    res = run_git(["ls-files", "--stage", "-z", "--", path], env=snapshot_env, check=False)
+    if res.returncode != 0 or not res.stdout:
+        return None
+    # Format: "<mode> <oid> <stage>\t<path>\0". A valid prepared index has stage 0.
+    record = res.stdout.split("\0", 1)[0]
+    meta, sep, actual_path = record.partition("\t")
+    if not sep:
+        return None
+    parts = meta.split(" ")
+    if len(parts) != 3 or parts[2] != "0" or actual_path != path:
+        return None
+    return parts[0], parts[1], actual_path
+
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
 
 def _preflight_result() -> tuple[int, dict[str, Any]]:
     rev = run_git(["rev-parse", "--git-dir"], check=False)
     if rev.returncode != 0:
-        return EXIT_NOT_A_REPO, {
-            "status": "error",
-            "code": "NOT_A_REPO",
-            "message": "Current directory is not a git repository.",
-        }
+        return EXIT_NOT_A_REPO, _error("NOT_A_REPO", "Current directory is not a git repository.")
 
     git_dir = Path(rev.stdout.strip())
     markers = {
@@ -317,333 +608,213 @@ def _preflight_result() -> tuple[int, dict[str, Any]]:
     }
     for op_name, marker_path in markers.items():
         if marker_path.exists():
-            return EXIT_OP_IN_PROGRESS, {
-                "status": "error",
-                "code": "OP_IN_PROGRESS",
-                "operation": op_name,
-                "message": f"{op_name} in progress; finish or abort it first.",
-            }
+            return EXIT_OP_IN_PROGRESS, _error(
+                "OP_IN_PROGRESS", f"{op_name} in progress; finish or abort it first.", operation=op_name,
+            )
 
-    head_result = run_git(["rev-parse", "HEAD"], check=False)
-    is_empty = head_result.returncode != 0
-    head_sha = head_result.stdout.strip() if not is_empty else None
-
-    branch_result = run_git(["rev-parse", "--abbrev-ref", "HEAD"], check=False)
-    branch = (
-        branch_result.stdout.strip()
-        if branch_result.returncode == 0 and branch_result.stdout.strip() != "HEAD"
-        else None
-    )
-
+    head, is_empty = _current_head()
+    branch = _current_branch()
     author = _get_author()
     remote_info = _get_remote_info(branch, is_empty)
-
-    status = run_git(["status", "--porcelain"])
-    if not status.stdout.strip():
+    status = run_git(["status", "--porcelain", "-z"])
+    if not status.stdout:
         return EXIT_WORKING_TREE_CLEAN, {
-            "status": "clean",
-            "code": "WORKING_TREE_CLEAN",
+            "status": "clean", "code": "WORKING_TREE_CLEAN",
             "message": "Working tree clean. Nothing to commit.",
-            "branch": branch,
-            "head": head_sha,
-            "is_empty": is_empty,
-            "author": author,
-            "remote_info": remote_info,
+            "branch": branch, "head": head, "is_empty": is_empty,
+            "author": author, "remote_info": remote_info,
         }
-
     return EXIT_OK, {
-        "status": "ok",
-        "branch": branch,
-        "head": head_sha,
-        "is_empty": is_empty,
-        "author": author,
-        "remote_info": remote_info,
+        "status": "ok", "branch": branch, "head": head, "is_empty": is_empty,
+        "author": author, "remote_info": remote_info,
     }
 
 
-def cmd_preflight(_args: argparse.Namespace) -> int:
-    emit_event("info", "preflight.start")
+def cmd_preflight(args: argparse.Namespace) -> int:
     code, payload = _preflight_result()
-    emit_result(payload)
-    if code == EXIT_WORKING_TREE_CLEAN:
-        emit_event("info", "preflight.clean")
-    elif code == EXIT_OK:
-        emit_event(
-            "info", "preflight.done",
-            branch=payload.get("branch"),
-            head=payload.get("head"),
-            is_empty=payload.get("is_empty"),
-        )
+    if code == EXIT_OK:
+        compact = {k: payload[k] for k in ("status", "branch", "author", "remote_info") if k in payload}
+        emit_for_args(args, compact, payload)
+    else:
+        emit_result(payload)
     return code
 
 
 # ---------------------------------------------------------------------------
-# collect
+# Snapshot manifest / collect
 # ---------------------------------------------------------------------------
 
-def _short_hash(path: str) -> str:
-    return hashlib.sha1(path.encode("utf-8")).hexdigest()[:12]
 
-
-def _parse_name_status(raw: str) -> list[dict[str, str]]:
-    """Parse `git diff --cached --name-status --find-renames=N` output.
-
-    Dedups renames by new path to avoid R+M duplicates.
-    """
-    seen_paths: set[str] = set()
-    entries: list[dict[str, str]] = []
-    for line in raw.splitlines():
-        if not line.strip():
-            continue
-        parts = line.split("\t")
-        status_raw = parts[0]
-        status = status_raw[0]
-        if status == "R" and len(parts) >= 3:
-            old_path, new_path = parts[1], parts[2]
-            if new_path in seen_paths:
-                continue
-            seen_paths.add(new_path)
-            entries.append({"status": "R", "path": new_path, "old_path": old_path})
-        elif status in {"A", "M", "D", "T", "C"} and len(parts) >= 2:
-            path = parts[1]
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            entries.append({"status": status, "path": path})
-    return entries
-
-
-def _commit_paths_for_entry(entry: dict[str, str]) -> list[str]:
-    """Paths to pass to `git commit --` so this index entry is fully recorded."""
-    if entry.get("status") == "R" and entry.get("old_path"):
-        return [entry["old_path"], entry["path"]]
-    return [entry["path"]]
-
-
-def _staged_entries_from_git() -> list[dict[str, str]]:
-    result = run_git(
-        ["diff", "--cached", "--name-status", "--find-renames=50"],
-    )
-    return _parse_name_status(result.stdout)
-
-
-def _all_staged_paths(entries: list[dict[str, str]]) -> set[str]:
-    paths: set[str] = set()
-    for entry in entries:
-        paths.update(_commit_paths_for_entry(entry))
-    return paths
-
-
-def _canonical_staged_paths(entries: list[dict[str, str]]) -> set[str]:
-    """One representative path per staged change (new path for renames)."""
-    return {entry["path"] for entry in entries}
-
-
-def _write_staging_manifest(temp_dir: Path, entries: list[dict[str, str]]) -> None:
+def _write_staging_manifest(
+    temp_dir: Path,
+    entries: list[dict[str, Any]],
+    *,
+    head_oid: Optional[str],
+    index_tree_oid: str,
+) -> None:
+    snapshot_env = {"GIT_INDEX_FILE": str(_snapshot_index_path(temp_dir))}
+    records = _snapshot_index_records(snapshot_env)
     manifest_entries: list[dict[str, Any]] = []
     for entry in entries:
         item: dict[str, Any] = {
             "status": entry["status"],
             "path": entry["path"],
-            "commit_paths": entry.get("commit_paths") or _commit_paths_for_entry(entry),
+            "commit_paths": _commit_paths_for_entry(entry),
         }
         if entry.get("old_path"):
             item["old_path"] = entry["old_path"]
+        rec = records.get(str(entry["path"]))
+        if rec is not None:
+            item["index"] = {"mode": rec[0], "oid": rec[1]}
         manifest_entries.append(item)
-    payload = {"version": 1, "entries": manifest_entries}
-    _manifest_path(temp_dir).write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    payload = {
+        "version": MANIFEST_VERSION,
+        "head_oid": head_oid,
+        "index_tree_oid": index_tree_oid,
+        "snapshot_index": SNAPSHOT_INDEX_FILENAME,
+        "entries": manifest_entries,
+    }
+    _atomic_write_json(_manifest_path(temp_dir), payload)
 
 
-def _load_staging_manifest(
-    temp_dir: Path,
-) -> tuple[Optional[list[dict[str, str]]], Optional[dict[str, Any]]]:
+def _load_staging_manifest(temp_dir: Path) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     path = _manifest_path(temp_dir)
     if not path.exists():
-        return None, {
-            "code": "MANIFEST_MISSING",
-            "path": _as_posix(path),
-            "hint": (
-                "Run `prepare` or `collect` first so staging-manifest.json is "
-                "written, or omit --yes-plan to read the index at commit time."
-            ),
-        }
+        return None, _error("MANIFEST_MISSING", "staging-manifest.json is missing.", path=_as_posix(path))
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        return None, {
-            "code": "MANIFEST_INVALID_JSON",
-            "path": _as_posix(path),
-            "error": str(exc),
-        }
-    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
-        return None, {
-            "code": "MANIFEST_SCHEMA",
-            "hint": "staging-manifest.json must be an object with an `entries` array.",
-        }
-    entries: list[dict[str, str]] = []
-    for raw in data["entries"]:
-        if not isinstance(raw, dict) or "path" not in raw or "status" not in raw:
-            return None, {
-                "code": "MANIFEST_ENTRY_INVALID",
-                "hint": "Each manifest entry needs `status` and `path`.",
-            }
-        entry: dict[str, str] = {
-            "status": str(raw["status"]),
-            "path": str(raw["path"]),
-        }
-        if raw.get("old_path"):
-            entry["old_path"] = str(raw["old_path"])
-        if isinstance(raw.get("commit_paths"), list):
-            entry["commit_paths"] = [str(p) for p in raw["commit_paths"]]
-        entries.append(entry)
-    return entries, None
-
-
-def _expand_commit_paths(
-    files: Sequence[str],
-    entries: list[dict[str, str]],
-) -> list[str]:
-    """Expand plan paths so renames include old_path and nothing stays staged."""
-    by_any: dict[str, dict[str, str]] = {}
-    for entry in entries:
-        for p in _commit_paths_for_entry(entry):
-            by_any[p] = entry
-
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for plan_path in files:
-        entry = by_any.get(plan_path)
-        candidates = _commit_paths_for_entry(entry) if entry else [plan_path]
-        for p in candidates:
-            if p not in seen:
-                seen.add(p)
-                ordered.append(p)
-    return ordered
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, _error("MANIFEST_INVALID_JSON", "staging-manifest.json is invalid.", detail=str(exc))
+    if not isinstance(data, dict) or data.get("version") != MANIFEST_VERSION or not isinstance(data.get("entries"), list):
+        return None, _error("MANIFEST_SCHEMA", "Unsupported or invalid staging manifest schema.")
+    return data, None
 
 
 def _collect_diff(path: str, unified_lines: int) -> tuple[str, int]:
-    """Return (diff_text, line_count) truncated to `unified_lines` context."""
-    result = run_git(
-        ["diff", "--cached", f"--unified={unified_lines}", "--", path],
-        check=False,
-    )
-    diff_text = result.stdout or ""
-    return diff_text, len(diff_text.splitlines())
+    res = run_git(["diff", "--cached", f"--unified={unified_lines}", "--", path], check=False)
+    text = res.stdout or ""
+    return text, len(text.splitlines())
 
 
 def _collect_core(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if args.no_add:
-        emit_event("info", "collect.skip_add", reason="--no-add: respecting current staging")
+        emit_event("info", "collect.skip_add", reason="--no-add")
     else:
         run_git(["add", "-A"])
         emit_event("info", "collect.staged_all")
 
-    name_status = run_git(
-        ["diff", "--cached", "--name-status", "--find-renames=50"],
-    )
-    entries = _parse_name_status(name_status.stdout)
-
+    entries = _staged_entries_from_git()
     if not entries:
         return EXIT_WORKING_TREE_CLEAN, {
-            "status": "clean",
-            "code": "WORKING_TREE_CLEAN",
-            "message": "Nothing is staged after `git add -A`.",
+            "status": "clean", "code": "WORKING_TREE_CLEAN",
+            "message": "Nothing is staged after `git add -A`." if not args.no_add else "Nothing is staged.",
         }
 
-    temp_dir = Path(tempfile.mkdtemp(prefix=TEMP_DIR_PREFIX))
-    max_files = getattr(args, "max_files", MAX_FILES_DEFAULT)
-    diffs_dir: Optional[Path] = None
-    if max_files > 0:
-        diffs_dir = _diffs_dir(temp_dir)
-        diffs_dir.mkdir(parents=True, exist_ok=True)
-    emit_event("info", "collect.temp_dir", path=_as_posix(temp_dir))
+    repo, repo_err = _repo_identity()
+    if repo_err is not None or repo is None:
+        return EXIT_NOT_A_REPO, repo_err or _error("NOT_A_REPO", "Repository identity unavailable.")
 
-    numstat = run_git(["diff", "--cached", "--numstat"])
-    added_total = 0
-    removed_total = 0
-    for line in numstat.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 2 and parts[0] != "-" and parts[1] != "-":
-            try:
-                added_total += int(parts[0])
-                removed_total += int(parts[1])
-            except ValueError:
-                continue
+    head_oid, _is_empty = _current_head()
+    index_tree_oid, tree_err = _index_tree_oid()
+    if index_tree_oid is None:
+        return EXIT_SNAPSHOT_ERROR, _error(CODE_SNAPSHOT_INVALID, "Could not freeze the current index tree.", git_stderr=tree_err)
 
-    summary_only = len(entries) > SUMMARY_ONLY_THRESHOLD
-    truncated = False
-    diffs_emitted = 0
+    temp_dir = Path(tempfile.mkdtemp(prefix=TEMP_DIR_PREFIX)).resolve()
+    try:
+        _new_session(temp_dir, repo, head_oid, index_tree_oid)
+        src_index = _index_path()
+        if src_index is None or not src_index.exists():
+            cleaned, _ = _cleanup_temp_dir(temp_dir)
+            return EXIT_SNAPSHOT_ERROR, _error(CODE_SNAPSHOT_MISSING, "Git index file could not be located.", cleaned=cleaned)
+        _atomic_copy(src_index, _snapshot_index_path(temp_dir))
 
-    # Payload stays lean: `commit_paths` only when it differs from [path]
-    # (renames); diff fields only on entries that actually got a diff file.
-    for entry in entries:
-        commit_paths = _commit_paths_for_entry(entry)
-        if len(commit_paths) > 1:
-            entry["commit_paths"] = commit_paths
-        if diffs_dir is None or entry["status"] == "D" or summary_only:
-            continue
-        if diffs_emitted >= max_files:
-            truncated = True
-            continue
-        diff_text, line_count = _collect_diff(
-            entry["path"], args.max_diff_lines_per_file,
-        )
-        if line_count > args.max_diff_lines_per_file * 4:
-            truncated = True
-        diff_path = diffs_dir / f"{_short_hash(entry['path'])}.diff"
-        try:
-            diff_path.write_text(diff_text, encoding="utf-8")
-            entry["diff_file"] = _as_posix(diff_path)
-            entry["diff_lines"] = line_count
-            diffs_emitted += 1
-        except OSError as exc:
-            emit_event(
-                "warn", "collect.diff_write_failed",
-                path=entry["path"], error=str(exc),
+        snapshot_env = {"GIT_INDEX_FILE": str(_snapshot_index_path(temp_dir))}
+        frozen_tree, frozen_err = _index_tree_oid(snapshot_env)
+        if frozen_tree != index_tree_oid:
+            cleaned, _ = _cleanup_temp_dir(temp_dir)
+            return EXIT_SNAPSHOT_ERROR, _error(
+                CODE_SNAPSHOT_INVALID,
+                "Frozen index does not match the index tree captured at prepare time.",
+                expected=index_tree_oid, actual=frozen_tree, detail=frozen_err, cleaned=cleaned,
             )
 
-    _write_staging_manifest(temp_dir, entries)
+        max_files = getattr(args, "max_files", MAX_FILES_DEFAULT)
+        diffs_dir: Optional[Path] = None
+        if max_files > 0:
+            diffs_dir = _diffs_dir(temp_dir)
+            diffs_dir.mkdir(parents=True, exist_ok=True)
 
-    payload: dict[str, Any] = {
-        "status": "ok",
-        "temp_dir": _as_posix(temp_dir),
-        "plan_path": _as_posix(_plan_path(temp_dir)),
-        "manifest_path": _as_posix(_manifest_path(temp_dir)),
-        "staged_files": entries,
-        "total_staged": len(entries),
-        "diff_summary": {
-            "total_added": added_total,
-            "total_removed": removed_total,
-        },
-        "summary_only": summary_only,
-        "truncated": truncated or max_files <= 0,
-    }
-    if diffs_dir is not None:
-        payload["diffs_dir"] = _as_posix(diffs_dir)
-    return EXIT_OK, payload
+        numstat = run_git(["diff", "--cached", "--numstat", "-z"])
+        added_total, removed_total = _parse_numstat_totals_z(numstat.stdout)
+        summary_only = len(entries) > SUMMARY_ONLY_THRESHOLD
+        truncated = False
+        diffs_emitted = 0
+
+        payload_entries: list[dict[str, Any]] = []
+        for raw_entry in entries:
+            entry: dict[str, Any] = dict(raw_entry)
+            commit_paths = _commit_paths_for_entry(entry)
+            if len(commit_paths) > 1:
+                entry["commit_paths"] = commit_paths
+            if diffs_dir is not None and entry["status"] != "D" and not summary_only:
+                if diffs_emitted >= max_files:
+                    truncated = True
+                else:
+                    diff_text, line_count = _collect_diff(entry["path"], args.max_diff_lines_per_file)
+                    diff_path = diffs_dir / f"{_short_hash(entry['path'])}.diff"
+                    _atomic_write_text(diff_path, diff_text)
+                    entry["diff_file"] = _as_posix(diff_path)
+                    entry["diff_lines"] = line_count
+                    diffs_emitted += 1
+            payload_entries.append(entry)
+
+        _write_staging_manifest(
+            temp_dir, payload_entries, head_oid=head_oid, index_tree_oid=index_tree_oid,
+        )
+        return EXIT_OK, {
+            "status": "ok",
+            "temp_dir": _as_posix(temp_dir),
+            "plan_path": _as_posix(_plan_path(temp_dir)),
+            "manifest_path": _as_posix(_manifest_path(temp_dir)),
+            "session_path": _as_posix(_session_path(temp_dir)),
+            "snapshot_index_path": _as_posix(_snapshot_index_path(temp_dir)),
+            "session_state": STATE_PREPARED,
+            "staged_files": payload_entries,
+            "total_staged": len(payload_entries),
+            "diff_summary": {"total_added": added_total, "total_removed": removed_total},
+            "summary_only": summary_only,
+            "truncated": truncated or max_files <= 0,
+            **({"diffs_dir": _as_posix(diffs_dir)} if diffs_dir is not None else {}),
+        }
+    except Exception:
+        # The sentinel already exists, so this removal is guarded.
+        _cleanup_temp_dir(temp_dir)
+        raise
+
+
+def _compact_collect_payload(payload: dict[str, Any], *, include_diff_meta: bool) -> dict[str, Any]:
+    keys = ("status", "temp_dir", "session_state", "staged_files", "total_staged", "diff_summary")
+    out = {k: payload[k] for k in keys if k in payload}
+    if include_diff_meta:
+        for key in ("summary_only", "truncated"):
+            if key in payload:
+                out[key] = payload[key]
+    return out
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
-    emit_event("info", "collect.start", no_add=args.no_add)
     code, payload = _collect_core(args)
-    emit_result(payload)
     if code == EXIT_OK:
-        summary = payload.get("diff_summary", {})
-        emit_event(
-            "info", "collect.done",
-            files=payload.get("total_staged"),
-            added=summary.get("total_added"),
-            removed=summary.get("total_removed"),
-        )
+        emit_for_args(args, _compact_collect_payload(payload, include_diff_meta=args.max_files > 0), payload)
+    else:
+        emit_result(payload)
     return code
 
 
 # ---------------------------------------------------------------------------
-# Auto plan (prepare)
+# Auto-plan / plan IO
 # ---------------------------------------------------------------------------
+
 
 def _normalize_path(path: str) -> str:
     return path.replace("\\", "/")
@@ -651,19 +822,15 @@ def _normalize_path(path: str) -> str:
 
 def _bucket_key(path: str) -> str:
     parts = _normalize_path(path).split("/")
-    if len(parts) >= 2:
-        return "/".join(parts[:2])
-    return parts[0]
+    return "/".join(parts[:2]) if len(parts) >= 2 else parts[0]
 
 
 def _fit_message(message: str, max_length: int) -> str:
-    if len(message) <= max_length:
-        return message
-    return message[:max_length].rstrip()
+    return message if len(message) <= max_length else message[:max_length].rstrip()
 
 
-def _infer_commit_type(entries: list[dict[str, str]], bucket: str) -> str:
-    norm = [_normalize_path(e["path"]) for e in entries]
+def _infer_commit_type(entries: list[dict[str, Any]], bucket: str) -> str:
+    norm = [_normalize_path(str(e["path"])) for e in entries]
     lower_bucket = bucket.lower()
     if all(p.endswith((".md", ".rst")) for p in norm):
         return "docs"
@@ -676,104 +843,64 @@ def _infer_commit_type(entries: list[dict[str, str]], bucket: str) -> str:
     return "refactor"
 
 
-def _build_group_message(
-    commit_type: str,
-    bucket: str,
-    entries: list[dict[str, str]],
-    max_length: int,
-) -> str:
+def _build_group_message(commit_type: str, bucket: str, entries: list[dict[str, Any]], max_length: int) -> str:
     slug = _normalize_path(bucket)
     if slug.startswith("skills/"):
         slug = slug[len("skills/"):]
-    slug = slug.replace("/", " ").strip() or "staged files"
+    slug = re.sub(r"\s+", " ", slug.replace("/", " ")).strip() or "staged files"
     verb = "add" if all(e["status"] == "A" for e in entries) else "update"
     prefix = f"{commit_type}: {verb} "
     budget = max_length - len(prefix)
     if budget < 1:
         return _fit_message(f"{commit_type}: {verb}", max_length)
-    if len(slug) > budget:
-        slug = slug[:budget].rstrip()
-    return _fit_message(f"{prefix}{slug}", max_length)
+    return _fit_message(prefix + slug[:budget].rstrip(), max_length)
 
 
-def _draft_plan_from_entries(
-    entries: list[dict[str, str]],
-    max_length: int = MAX_MESSAGE_LENGTH_DEFAULT,
-) -> dict[str, Any]:
-    deletions = sorted(e["path"] for e in entries if e.get("status") == "D")
+def _draft_plan_from_entries(entries: list[dict[str, Any]], max_length: int = MAX_MESSAGE_LENGTH_DEFAULT) -> dict[str, Any]:
+    deletions = sorted(str(e["path"]) for e in entries if e.get("status") == "D")
     others = [e for e in entries if e.get("status") != "D"]
-
-    buckets: dict[str, list[dict[str, str]]] = {}
+    buckets: dict[str, list[dict[str, Any]]] = {}
     for entry in others:
-        key = _bucket_key(entry["path"])
-        buckets.setdefault(key, []).append(entry)
-
+        buckets.setdefault(_bucket_key(str(entry["path"])), []).append(entry)
     groups: list[dict[str, Any]] = []
     gid = 1
-
     if deletions:
+        groups.append({"id": gid, "message": _fit_message("chore: remove deleted paths", max_length), "files": deletions})
+        gid += 1
+    for key in sorted(buckets):
+        group_entries = sorted(buckets[key], key=lambda e: str(e["path"]))
+        ctype = _infer_commit_type(group_entries, key)
         groups.append({
             "id": gid,
-            "message": _fit_message("chore: remove deleted paths", max_length),
-            "files": deletions,
+            "message": _build_group_message(ctype, key, group_entries, max_length),
+            "files": [str(e["path"]) for e in group_entries],
         })
         gid += 1
-
-    for key in sorted(buckets.keys()):
-        group_entries = sorted(buckets[key], key=lambda e: e["path"])
-        commit_type = _infer_commit_type(group_entries, key)
-        groups.append({
-            "id": gid,
-            "message": _build_group_message(commit_type, key, group_entries, max_length),
-            "files": [e["path"] for e in group_entries],
-        })
-        gid += 1
-
     if not groups:
-        canonical = sorted(_canonical_staged_paths(entries))
-        groups.append({
-            "id": 1,
-            "message": _fit_message("chore: update staged files", max_length),
-            "files": canonical,
-        })
-
+        groups.append({"id": 1, "message": "chore: update staged files", "files": sorted(_canonical_staged_paths(entries))})
     return {"version": 1, "groups": groups}
 
 
-def _write_plan(plan_path: Path, plan: dict[str, Any]) -> None:
-    plan_path.write_text(
-        json.dumps(plan, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+def _write_plan(plan_path: Path, plan: dict[str, Any]) -> str:
+    _atomic_write_json(plan_path, plan)
+    return _sha256_file(plan_path)
 
 
-# ---------------------------------------------------------------------------
-# validate
-# ---------------------------------------------------------------------------
-
-def _load_plan(plan_path: Path) -> tuple[Optional[dict], Optional[dict]]:
-    """Load a plan JSON file. Returns (plan, error_payload)."""
+def _load_plan(plan_path: Path) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     if not plan_path.exists():
-        return None, {
-            "code": "PLAN_FILE_MISSING",
-            "path": _as_posix(plan_path),
-            "hint": f"Write the commit plan to {_as_posix(plan_path)} before validating.",
-        }
+        return None, _error("PLAN_FILE_MISSING", "commit-plan.json is missing.", path=_as_posix(plan_path))
     try:
         data = json.loads(plan_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        return None, {
-            "code": "PLAN_FILE_INVALID_JSON",
-            "path": _as_posix(plan_path),
-            "error": str(exc),
-            "hint": "Fix the JSON syntax before retrying.",
-        }
-    if not isinstance(data, dict) or "groups" not in data or not isinstance(data["groups"], list):
-        return None, {
-            "code": "PLAN_SCHEMA_ROOT",
-            "hint": "Plan must be an object with a top-level `groups` array.",
-        }
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, _error("PLAN_FILE_INVALID_JSON", "commit-plan.json is invalid JSON.", detail=str(exc))
+    if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
+        return None, _error("PLAN_SCHEMA_ROOT", "Plan must be an object with a `groups` array.")
     return data, None
+
+
+def build_commit_regex(allowed_types: Sequence[str], max_length: int) -> re.Pattern[str]:
+    types_alt = "|".join(re.escape(t) for t in allowed_types)
+    return re.compile(rf"^(?:{types_alt})!?: .{{1,{max_length}}}$")
 
 
 def _validate_plan_core(
@@ -781,806 +908,822 @@ def _validate_plan_core(
     *,
     allowed_types: Sequence[str],
     max_length: int,
-    skip_staging_check: bool,
+    staged_entries: list[dict[str, Any]],
 ) -> tuple[bool, list[dict[str, Any]], int]:
     regex = build_commit_regex(allowed_types, max_length)
     errors: list[dict[str, Any]] = []
     plan_paths: list[str] = []
-    path_to_groups: dict[str, list[int]] = {}
-
-    for idx, group in enumerate(plan["groups"], start=1):
+    path_to_groups: dict[str, list[Any]] = {}
+    groups = plan.get("groups", [])
+    if not groups:
+        errors.append({"code": "EMPTY_PLAN", "hint": "Plan must contain at least one group."})
+    if len(groups) > max(1, len(staged_entries)):
+        errors.append({"code": "TOO_MANY_GROUPS", "groups": len(groups), "staged_files": len(staged_entries)})
+    for idx, group in enumerate(groups, start=1):
+        if not isinstance(group, dict):
+            errors.append({"code": "INVALID_GROUP", "index": idx})
+            continue
         gid = group.get("id", idx)
         message = group.get("message", "")
         files = group.get("files", [])
-
         if not isinstance(message, str) or not regex.match(message):
             errors.append({
-                "code": "INVALID_MESSAGE_FORMAT",
-                "group_id": gid,
-                "message": message,
-                "hint": (
-                    "Expected `<type>[!]: <description>` in a single line "
-                    f"up to {max_length} chars. Scope (parentheses) is "
-                    "not allowed. Allowed types: "
-                    f"{', '.join(allowed_types)}."
-                ),
+                "code": "INVALID_MESSAGE_FORMAT", "group_id": gid, "message": message,
+                "hint": f"Expected `<type>[!]: <description>` up to {max_length} chars; scope is not allowed.",
             })
-
         if not isinstance(files, list) or not files:
-            errors.append({
-                "code": "EMPTY_FILE_LIST",
-                "group_id": gid,
-                "hint": "Every group must contain at least one file.",
-            })
+            errors.append({"code": "EMPTY_FILE_LIST", "group_id": gid})
             continue
-
         for path in files:
             if not isinstance(path, str) or not path:
-                errors.append({
-                    "code": "INVALID_FILE_ENTRY",
-                    "group_id": gid,
-                    "value": path,
-                    "hint": "Files must be non-empty strings.",
-                })
+                errors.append({"code": "INVALID_FILE_ENTRY", "group_id": gid, "value": path})
                 continue
             plan_paths.append(path)
             path_to_groups.setdefault(path, []).append(gid)
+    for path, gids in path_to_groups.items():
+        if len(gids) > 1:
+            errors.append({"code": "DUPLICATE_FILE_ACROSS_GROUPS", "path": path, "groups": gids})
 
-    for path, groups in path_to_groups.items():
-        if len(groups) > 1:
-            errors.append({
-                "code": "DUPLICATE_FILE_ACROSS_GROUPS",
-                "path": path,
-                "groups": groups,
-                "hint": "Each file must appear in exactly one group.",
-            })
-
-    if not skip_staging_check:
-        staged_entries = _staged_entries_from_git()
-        staged_all = _all_staged_paths(staged_entries)
-        canonical_staged = _canonical_staged_paths(staged_entries)
-        plan_set = set(plan_paths)
-
-        for path in plan_set:
-            if path not in staged_all:
-                errors.append({
-                    "code": "FILE_NOT_STAGED",
-                    "path": path,
-                    "hint": (
-                        "File is listed in the plan but not currently staged. "
-                        "Run `prepare` or `collect` again to refresh staging."
-                    ),
-                })
-
-        missing_from_plan = sorted(canonical_staged - plan_set)
-        if missing_from_plan:
-            hints: list[str] = []
-            for path in missing_from_plan:
-                entry = next((e for e in staged_entries if e["path"] == path), None)
-                if entry and entry.get("status") == "D":
-                    hints.append(f"{path} (deleted — must be in a group)")
-                elif entry and entry.get("status") == "R":
-                    hints.append(
-                        f"{path} (rename from `{entry['old_path']}` — list the new path; "
-                        "old path is included automatically on commit)"
-                    )
-                else:
-                    hints.append(path)
-            errors.append({
-                "code": "STAGED_BUT_UNASSIGNED",
-                "paths": missing_from_plan,
-                "details": hints,
-                "hint": (
-                    "Every staged change must appear in exactly one group "
-                    "(use the new path for renames; deletions use the deleted path)."
-                ),
-            })
-
+    staged_all = _all_staged_paths(staged_entries)
+    canonical = _canonical_staged_paths(staged_entries)
+    plan_set = set(plan_paths)
+    for path in sorted(plan_set):
+        if path not in staged_all:
+            errors.append({"code": "FILE_NOT_STAGED", "path": path})
+    missing = sorted(canonical - plan_set)
+    if missing:
+        errors.append({"code": "STAGED_BUT_UNASSIGNED", "paths": missing})
     return (not errors, errors, len(plan_paths))
 
 
-def cmd_validate(args: argparse.Namespace) -> int:
-    temp_dir = Path(args.temp_dir)
-    plan_path = _plan_path(temp_dir)
-    emit_event("info", "validate.start", plan=_as_posix(plan_path))
+def _manifest_entries(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    return [dict(x) for x in manifest.get("entries", []) if isinstance(x, dict)]
 
-    plan, err = _load_plan(plan_path)
-    if err is not None:
-        emit_result({"status": "invalid", "errors": [err]})
-        return EXIT_PLAN_INVALID
 
-    assert plan is not None
-    allowed_types = tuple(t.strip() for t in args.allowed_types.split(",") if t.strip())
-    ok, errors, file_count = _validate_plan_core(
-        plan,
-        allowed_types=allowed_types,
-        max_length=args.max_length,
-        skip_staging_check=args.skip_staging_check,
+def _check_snapshot_freshness(
+    temp_dir: Path,
+    session: dict[str, Any],
+    *,
+    check_index: bool = True,
+) -> Optional[dict[str, Any]]:
+    current_head, _ = _current_head()
+    if current_head != session.get("head_oid"):
+        return _error(
+            CODE_STALE_HEAD,
+            "HEAD changed after prepare; the approved snapshot is stale.",
+            prepared_head=session.get("head_oid"), current_head=current_head,
+        )
+    if check_index:
+        current_tree, tree_err = _index_tree_oid()
+        if current_tree is None:
+            return _error(CODE_STALE_INDEX, "Current index cannot be compared to the prepared snapshot.", detail=tree_err)
+        if current_tree != session.get("index_tree_oid"):
+            return _error(
+                CODE_STALE_INDEX,
+                "The Git index changed after prepare; refresh the session before committing.",
+                prepared_index_tree=session.get("index_tree_oid"), current_index_tree=current_tree,
+            )
+    snapshot = _snapshot_index_path(temp_dir)
+    if not snapshot.exists():
+        return _error(CODE_SNAPSHOT_MISSING, "Frozen index snapshot is missing.")
+    snapshot_tree, snap_err = _index_tree_oid({"GIT_INDEX_FILE": str(snapshot)})
+    if snapshot_tree != session.get("index_tree_oid"):
+        return _error(
+            CODE_SNAPSHOT_INVALID,
+            "Frozen index snapshot no longer matches its recorded tree.",
+            expected=session.get("index_tree_oid"), actual=snapshot_tree, detail=snap_err,
+        )
+    return None
+
+
+def _load_validated_context(
+    temp_dir: Path,
+    *,
+    allowed_types: Sequence[str],
+    max_length: int,
+    check_freshness: bool,
+) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]], list[dict[str, Any]], Optional[dict[str, Any]]]:
+    session, session_err = _load_managed_session(temp_dir)
+    if session_err is not None or session is None:
+        return None, None, None, [], session_err
+    manifest, manifest_err = _load_staging_manifest(temp_dir)
+    if manifest_err is not None or manifest is None:
+        return session, None, None, [], manifest_err
+    if check_freshness:
+        stale = _check_snapshot_freshness(temp_dir, session)
+        if stale is not None:
+            return session, manifest, None, [], stale
+    plan, plan_err = _load_plan(_plan_path(temp_dir))
+    if plan_err is not None or plan is None:
+        return session, manifest, None, [], plan_err
+    entries = _manifest_entries(manifest)
+    ok, errors, _ = _validate_plan_core(
+        plan, allowed_types=allowed_types, max_length=max_length, staged_entries=entries,
     )
-
     if not ok:
-        emit_result({"status": "invalid", "errors": errors})
-        emit_event("warn", "validate.failed", error_count=len(errors))
-        return EXIT_PLAN_INVALID
+        return session, manifest, plan, entries, {
+            "status": "invalid", "code": CODE_PLAN_INVALID, "errors": errors,
+        }
+    return session, manifest, plan, entries, None
 
-    emit_result({
-        "status": "ok",
-        "groups": len(plan["groups"]),
-        "files": file_count,
-    })
-    emit_event("info", "validate.done", groups=len(plan["groups"]), files=file_count)
-    return EXIT_OK
+
+# ---------------------------------------------------------------------------
+# prepare / validate / plan-update / approve
+# ---------------------------------------------------------------------------
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:
-    emit_event("info", "prepare.start", no_add=args.no_add)
-
     pre_code, preflight = _preflight_result()
     if pre_code != EXIT_OK:
         emit_result(preflight)
         return pre_code
-
     collect_args = argparse.Namespace(
         no_add=args.no_add,
         max_files=args.max_files,
         max_diff_lines_per_file=args.max_diff_lines_per_file,
     )
-    emit_event("info", "collect.start", no_add=args.no_add)
-    col_code, collect_payload = _collect_core(collect_args)
+    col_code, payload = _collect_core(collect_args)
     if col_code != EXIT_OK:
-        emit_result({**collect_payload, "preflight": preflight})
+        verbose_error = {**payload, "preflight": preflight}
+        emit_for_args(args, payload, verbose_error)
         return col_code
-
-    entries = collect_payload["staged_files"]
+    entries = payload["staged_files"]
     allowed_types = tuple(t.strip() for t in args.allowed_types.split(",") if t.strip())
-    plan = _draft_plan_from_entries(entries, max_length=args.max_length)
-    plan_path = Path(collect_payload["plan_path"])
-    _write_plan(plan_path, plan)
-
+    plan = _draft_plan_from_entries(entries, args.max_length)
+    plan_path = Path(payload["plan_path"])
+    plan_sha = _write_plan(plan_path, plan)
+    temp_dir = Path(payload["temp_dir"])
+    session, err = _load_managed_session(temp_dir)
+    if err is not None or session is None:
+        emit_result(err or _error(CODE_SESSION_INVALID, "Could not load new session."))
+        return EXIT_UNMANAGED_TEMP
+    session["plan_sha256"] = plan_sha
+    _save_session(temp_dir, session)
+    manifest, _ = _load_staging_manifest(temp_dir)
     ok, errors, file_count = _validate_plan_core(
         plan,
         allowed_types=allowed_types,
         max_length=args.max_length,
-        skip_staging_check=False,
+        staged_entries=_manifest_entries(manifest or {}),
     )
     if not ok:
         emit_result({
-            "status": "invalid",
-            "code": "AUTO_PLAN_INVALID",
-            "errors": errors,
-            "preflight": preflight,
-            "temp_dir": collect_payload["temp_dir"],
-            "plan_path": collect_payload["plan_path"],
-            "hint": "Auto-generated plan failed validation; report as a tool bug.",
+            "status": "invalid", "code": "AUTO_PLAN_INVALID", "errors": errors,
+            "preflight": preflight, "temp_dir": payload["temp_dir"], "plan_path": payload["plan_path"],
         })
-        emit_event("warn", "prepare.auto_plan_failed", error_count=len(errors))
         return EXIT_PLAN_INVALID
-
-    emit_result({
-        "status": "ok",
+    verbose_payload = {
+        **payload,
         "auto_plan": True,
-        "temp_dir": collect_payload["temp_dir"],
-        "plan_path": collect_payload["plan_path"],
         "plan": plan,
         "preflight": preflight,
-        "validate": {
-            "status": "ok",
-            "groups": len(plan["groups"]),
-            "files": file_count,
-        },
-        "staged_files": entries,
-        "total_staged": collect_payload["total_staged"],
-        "diff_summary": collect_payload["diff_summary"],
-        "truncated": collect_payload["truncated"],
-        "manifest_path": collect_payload.get("manifest_path"),
+        "validate": {"status": "ok", "groups": len(plan["groups"]), "files": file_count},
+        "plan_sha256": plan_sha,
+        "session_state": session["state"],
+    }
+    compact = _compact_collect_payload(payload, include_diff_meta=args.max_files > 0)
+    compact.update({
+        "branch": preflight.get("branch"),
+        "author": preflight.get("author"),
+        "remote_info": preflight.get("remote_info"),
+        "plan": plan,
     })
-    emit_event(
-        "info", "prepare.done",
-        groups=len(plan["groups"]), files=file_count,
+    emit_for_args(args, compact, verbose_payload)
+    return EXIT_OK
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    temp_dir = Path(args.temp_dir)
+    allowed_types = tuple(t.strip() for t in args.allowed_types.split(",") if t.strip())
+    session, manifest, plan, entries, err = _load_validated_context(
+        temp_dir,
+        allowed_types=allowed_types,
+        max_length=args.max_length,
+        check_freshness=not args.skip_staging_check,
     )
+    if err is not None:
+        emit_result(err)
+        if err.get("code") in {CODE_STALE_HEAD, CODE_STALE_INDEX, CODE_SNAPSHOT_MISSING, CODE_SNAPSHOT_INVALID}:
+            return EXIT_STALE
+        if err.get("code") in {CODE_UNMANAGED_TEMP_DIR, CODE_SESSION_MISSING, CODE_SESSION_INVALID}:
+            return EXIT_UNMANAGED_TEMP
+        return EXIT_PLAN_INVALID
+    assert session is not None and plan is not None
+    plan_sha = _sha256_file(_plan_path(temp_dir))
+    if session.get("plan_sha256") != plan_sha:
+        emit_result(_error(
+            CODE_STALE_PLAN,
+            "Plan file changed outside `prepare`/`plan-update`; validation refused.",
+            registered_plan_sha256=session.get("plan_sha256"), current_plan_sha256=plan_sha,
+        ))
+        return EXIT_STALE
+    verbose_payload = {
+        "status": "ok", "groups": len(plan["groups"]), "files": len([p for g in plan["groups"] for p in g.get("files", [])]),
+        "plan": plan, "plan_sha256": plan_sha, "session_state": session["state"],
+    }
+    compact = {k: verbose_payload[k] for k in ("status", "groups", "files", "session_state")}
+    emit_for_args(args, compact, verbose_payload)
+    return EXIT_OK
+
+
+def cmd_plan_update(args: argparse.Namespace) -> int:
+    temp_dir = Path(args.temp_dir)
+    session, session_err = _load_managed_session(temp_dir)
+    if session_err is not None or session is None:
+        emit_result(session_err or _error(CODE_SESSION_INVALID, "Invalid session."))
+        return EXIT_UNMANAGED_TEMP
+    state_err = _require_state(session, [STATE_PREPARED])
+    if state_err is not None:
+        emit_result(state_err)
+        return EXIT_INVALID_STATE
+    stale = _check_snapshot_freshness(temp_dir, session)
+    if stale is not None:
+        emit_result(stale)
+        return EXIT_STALE
+    current, plan_err = _load_plan(_plan_path(temp_dir))
+    if getattr(args, "plan_file", None) is not None:
+        try:
+            candidate = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            emit_result({"status": "invalid", "code": CODE_PLAN_INVALID, "errors": [{"code": "PLAN_FILE_INVALID", "detail": str(exc)}]})
+            return EXIT_PLAN_INVALID
+    elif args.plan_json is not None:
+        try:
+            if args.plan_json == "-":
+                candidate = json.load(sys.stdin)
+            else:
+                candidate = json.loads(args.plan_json)
+        except (OSError, json.JSONDecodeError) as exc:
+            emit_result({"status": "invalid", "code": CODE_PLAN_INVALID, "errors": [{"code": "PLAN_JSON_INVALID", "detail": str(exc)}]})
+            return EXIT_PLAN_INVALID
+    else:
+        if plan_err is not None or current is None:
+            emit_result(plan_err or _error("PLAN_FILE_MISSING", "Plan missing."))
+            return EXIT_PLAN_INVALID
+        current_sha = _sha256_file(_plan_path(temp_dir))
+        if current_sha != session.get("plan_sha256"):
+            emit_result(_error(
+                CODE_STALE_PLAN,
+                "Plan file changed outside `prepare`/`plan-update`; message update refused.",
+                registered_plan_sha256=session.get("plan_sha256"), current_plan_sha256=current_sha,
+            ))
+            return EXIT_STALE
+        candidate = json.loads(json.dumps(current))
+
+    if args.message:
+        by_id = {str(g.get("id", i + 1)): g for i, g in enumerate(candidate.get("groups", [])) if isinstance(g, dict)}
+        for spec in args.message:
+            if "=" not in spec:
+                emit_result({"status": "invalid", "code": CODE_PLAN_INVALID, "errors": [{"code": "MESSAGE_UPDATE_FORMAT", "value": spec}]})
+                return EXIT_PLAN_INVALID
+            gid, text = spec.split("=", 1)
+            group = by_id.get(gid)
+            if group is None:
+                emit_result({"status": "invalid", "code": CODE_PLAN_INVALID, "errors": [{"code": "GROUP_NOT_FOUND", "group_id": gid}]})
+                return EXIT_PLAN_INVALID
+            group["message"] = text
+
+    manifest, manifest_err = _load_staging_manifest(temp_dir)
+    if manifest_err is not None or manifest is None:
+        emit_result(manifest_err or _error("MANIFEST_MISSING", "Manifest missing."))
+        return EXIT_PLAN_INVALID
+    allowed_types = tuple(t.strip() for t in args.allowed_types.split(",") if t.strip())
+    ok, errors, file_count = _validate_plan_core(
+        candidate,
+        allowed_types=allowed_types,
+        max_length=args.max_length,
+        staged_entries=_manifest_entries(manifest),
+    )
+    if not ok:
+        emit_result({"status": "invalid", "code": CODE_PLAN_INVALID, "errors": errors})
+        return EXIT_PLAN_INVALID
+
+    plan_sha = _write_plan(_plan_path(temp_dir), candidate)
+    session["plan_sha256"] = plan_sha
+    session["approved_plan_sha256"] = None
+    session["plan_revision"] = int(session.get("plan_revision", 0)) + 1
+    _save_session(temp_dir, session)
+    verbose_payload = {
+        "status": "ok", "plan": candidate, "groups": len(candidate["groups"]), "files": file_count,
+        "plan_sha256": plan_sha, "plan_revision": session["plan_revision"], "session_state": session["state"],
+    }
+    compact = {k: verbose_payload[k] for k in ("status", "plan", "groups", "files", "session_state")}
+    emit_for_args(args, compact, verbose_payload)
+    return EXIT_OK
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    temp_dir = Path(args.temp_dir)
+    initial_session, initial_err = _load_managed_session(temp_dir)
+    if initial_err is not None or initial_session is None:
+        emit_result(initial_err or _error(CODE_SESSION_INVALID, "Invalid session."))
+        return EXIT_UNMANAGED_TEMP
+    state_err = _require_state(initial_session, [STATE_PREPARED])
+    if state_err is not None:
+        emit_result(state_err)
+        return EXIT_INVALID_STATE
+    plan_path = _plan_path(temp_dir)
+    if plan_path.exists() and _sha256_file(plan_path) != initial_session.get("plan_sha256"):
+        emit_result(_error(CODE_STALE_PLAN, "Plan file changed outside the plan-update flow."))
+        return EXIT_STALE
+    allowed_types = tuple(t.strip() for t in args.allowed_types.split(",") if t.strip())
+    session, _manifest, plan, _entries, err = _load_validated_context(
+        temp_dir, allowed_types=allowed_types, max_length=args.max_length, check_freshness=True,
+    )
+    if err is not None:
+        emit_result(err)
+        if err.get("code") in {CODE_STALE_HEAD, CODE_STALE_INDEX, CODE_SNAPSHOT_MISSING, CODE_SNAPSHOT_INVALID}:
+            return EXIT_STALE
+        if err.get("code") in {CODE_UNMANAGED_TEMP_DIR, CODE_SESSION_MISSING, CODE_SESSION_INVALID}:
+            return EXIT_UNMANAGED_TEMP
+        return EXIT_PLAN_INVALID
+    assert session is not None and plan is not None
+    plan_sha = _sha256_file(_plan_path(temp_dir))
+    # Direct writes are detected: approval accepts only the plan hash registered
+    # by prepare/plan-update/validate.
+    if plan_sha != session.get("plan_sha256"):
+        emit_result(_error(CODE_STALE_PLAN, "Plan file changed outside the plan-update flow."))
+        return EXIT_STALE
+    session["state"] = STATE_APPROVED
+    session["approved_plan_sha256"] = plan_sha
+    session["approved_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    _save_session(temp_dir, session)
+    verbose_payload = {
+        "status": "ok", "session_state": STATE_APPROVED, "plan_sha256": plan_sha,
+        "groups": len(plan["groups"]),
+    }
+    compact = {k: verbose_payload[k] for k in ("status", "session_state", "groups")}
+    emit_for_args(args, compact, verbose_payload)
     return EXIT_OK
 
 
 # ---------------------------------------------------------------------------
-# execute
+# Execute from immutable snapshot
 # ---------------------------------------------------------------------------
 
+
 def _format_git_timestamp(moment: datetime) -> str:
-    """Return a git-compatible date string like `2026-04-22T14:30:15+00:00`."""
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
-def _perform_rollback(state: dict) -> tuple[bool, Optional[str]]:
-    """Roll back the commits in `state`. Returns (success, error_message)."""
-    n = len(state.get("commits_done", []))
-    if n == 0:
+def _perform_rollback(head_before: Optional[str], commits_done: int) -> tuple[bool, Optional[str]]:
+    if commits_done == 0:
         return True, None
     try:
-        if state.get("head_was_empty"):
+        if head_before is None:
             run_git(["update-ref", "-d", "HEAD"])
         else:
-            run_git(["reset", "--soft", f"HEAD~{n}"])
+            run_git(["reset", "--soft", head_before])
         return True, None
     except subprocess.CalledProcessError as exc:
         return False, (exc.stderr or "").strip() or str(exc)
 
 
-def _resolve_staged_entries_for_execute(
-    temp_dir: Path,
-    yes_plan: bool,
-) -> tuple[Optional[list[dict[str, str]]], Optional[dict[str, Any]]]:
-    if yes_plan:
-        return _load_staging_manifest(temp_dir)
-    return _staged_entries_from_git(), None
+def _build_group_index(
+    group_index: Path,
+    *,
+    head_exists: bool,
+    commit_paths: Sequence[str],
+    snapshot_index: Path,
+) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    try:
+        if group_index.exists():
+            group_index.unlink()
+    except OSError as exc:
+        return None, _error("GROUP_INDEX_INIT_FAILED", "Could not reset temporary commit index.", detail=str(exc))
+    group_env = {"GIT_INDEX_FILE": str(group_index)}
+    read_args = ["read-tree", "HEAD"] if head_exists else ["read-tree", "--empty"]
+    read = run_git(read_args, env=group_env, check=False)
+    if read.returncode != 0:
+        return None, _error("GROUP_INDEX_INIT_FAILED", "Could not initialize temporary commit index.", git_stderr=(read.stderr or "").strip())
+    snapshot_env = {"GIT_INDEX_FILE": str(snapshot_index)}
+    records = _snapshot_index_records(snapshot_env)
+    info_lines: list[str] = []
+    removes: list[str] = []
+    for path in commit_paths:
+        rec = records.get(path)
+        if rec is None:
+            removes.append(path)
+        else:
+            mode, oid = rec
+            info_lines.append(f"{mode} {oid} 0\t{path}\0")
+    if info_lines:
+        add = run_git(["update-index", "-z", "--index-info"], env=group_env, input_text="".join(info_lines), check=False)
+        if add.returncode != 0:
+            return None, _error("GROUP_INDEX_UPDATE_FAILED", "Could not apply frozen blob to temporary commit index.", git_stderr=(add.stderr or "").strip())
+    if removes:
+        rm = run_git(["update-index", "--force-remove", "-z", "--stdin"], env=group_env, input_text="\0".join(removes) + "\0", check=False)
+        if rm.returncode != 0:
+            return None, _error("GROUP_INDEX_UPDATE_FAILED", "Could not apply deletion to temporary commit index.", git_stderr=(rm.stderr or "").strip())
+    tree, tree_err = _index_tree_oid(group_env)
+    if tree is None:
+        return None, _error("GROUP_INDEX_WRITE_FAILED", "Could not write temporary commit tree.", git_stderr=tree_err)
+    return tree, None
 
 
 def cmd_execute(args: argparse.Namespace) -> int:
     temp_dir = Path(args.temp_dir)
-    plan_path = _plan_path(temp_dir)
-    emit_event(
-        "info", "execute.start",
-        plan=_as_posix(plan_path),
-        dry_run=not args.confirm,
-        yes_plan=args.yes_plan,
+    session, session_err = _load_managed_session(temp_dir)
+    if session_err is not None or session is None:
+        emit_result(session_err or _error(CODE_SESSION_INVALID, "Invalid session."))
+        return EXIT_UNMANAGED_TEMP
+
+    if args.confirm:
+        state_err = _require_state(session, [STATE_APPROVED])
+        if state_err is not None:
+            emit_result(state_err)
+            return EXIT_INVALID_STATE
+        plan_path = _plan_path(temp_dir)
+        if plan_path.exists() and _sha256_file(plan_path) != session.get("approved_plan_sha256"):
+            emit_result(_error(CODE_STALE_PLAN, "The plan changed after approval; execute refused."))
+            return EXIT_STALE
+    else:
+        state_err = _require_state(session, [STATE_PREPARED, STATE_APPROVED])
+        if state_err is not None:
+            emit_result(state_err)
+            return EXIT_INVALID_STATE
+
+    allowed_types = tuple(t.strip() for t in args.allowed_types.split(",") if t.strip())
+    _s, manifest, plan, entries, context_err = _load_validated_context(
+        temp_dir, allowed_types=allowed_types, max_length=args.max_length, check_freshness=True,
     )
-
-    plan, err = _load_plan(plan_path)
-    if err is not None:
-        emit_result({"status": "error", "code": err["code"], "detail": err})
+    if context_err is not None:
+        emit_result(context_err)
+        if context_err.get("code") in {CODE_STALE_HEAD, CODE_STALE_INDEX, CODE_STALE_PLAN, CODE_SNAPSHOT_MISSING, CODE_SNAPSHOT_INVALID}:
+            return EXIT_STALE
         return EXIT_PLAN_INVALID
-    assert plan is not None
+    assert manifest is not None and plan is not None
 
-    staged_entries, manifest_err = _resolve_staged_entries_for_execute(
-        temp_dir, args.yes_plan,
-    )
-    if manifest_err is not None:
-        emit_result({"status": "error", "code": manifest_err["code"], "detail": manifest_err})
-        return EXIT_PLAN_INVALID
-
-    head_result = run_git(["rev-parse", "HEAD"], check=False)
-    head_was_empty = head_result.returncode != 0
-    head_before = head_result.stdout.strip() if not head_was_empty else None
-
-    use_sync_timestamp = not args.natural_timestamps
+    plan_sha = _sha256_file(_plan_path(temp_dir))
+    head_before, head_was_empty = _current_head()
     batch_ts_iso: Optional[str] = None
-    env_for_commits: dict[str, str] = {}
-    if use_sync_timestamp:
-        now = datetime.now(timezone.utc)
-        batch_ts_iso = _format_git_timestamp(now)
-        env_for_commits = {
-            "GIT_AUTHOR_DATE": batch_ts_iso,
-            "GIT_COMMITTER_DATE": batch_ts_iso,
-        }
+    commit_env_base: dict[str, str] = {}
+    if not args.natural_timestamps:
+        batch_ts_iso = _format_git_timestamp(datetime.now(timezone.utc))
+        commit_env_base.update({"GIT_AUTHOR_DATE": batch_ts_iso, "GIT_COMMITTER_DATE": batch_ts_iso})
 
     if not args.confirm:
         emit_result({
-            "status": "dry_run",
-            "message": "Dry run; pass --confirm to actually commit.",
-            "head_before": head_before,
-            "head_was_empty": head_was_empty,
-            "synchronized_timestamp": batch_ts_iso,
-            "temp_dir": _as_posix(temp_dir),
-            "yes_plan": args.yes_plan,
+            "status": "dry_run", "session_state": session["state"],
+            "head_before": head_before, "synchronized_timestamp": batch_ts_iso,
             "groups": [
                 {
-                    "id": g.get("id", i + 1),
-                    "message": g.get("message"),
-                    "files": g.get("files", []),
-                    "commit_paths": _expand_commit_paths(
-                        g.get("files", []), staged_entries,
-                    ),
+                    "id": g.get("id", i + 1), "message": g.get("message"), "files": g.get("files", []),
+                    "commit_paths": _expand_commit_paths(g.get("files", []), entries),
                 }
                 for i, g in enumerate(plan["groups"])
             ],
         })
-        emit_event("info", "execute.dry_run")
         return EXIT_OK
 
-    rollback_state: dict[str, Any] = {
-        "head_was_empty": head_was_empty,
-        "commits_done": [],
-    }
-
-    created: list[dict[str, str]] = []
+    snapshot_index = _snapshot_index_path(temp_dir)
+    created: list[dict[str, Any]] = []
     total = len(plan["groups"])
+    group_index = temp_dir / "execute-group.index"
 
     for idx, group in enumerate(plan["groups"], start=1):
         gid = group.get("id", idx)
-        message = group["message"]
-        files = _expand_commit_paths(group.get("files", []), staged_entries)
-        emit_event("info", "execute.commit.start", group=gid, index=idx, total=total)
-
-        try:
-            run_git(
-                ["commit", "-m", message, "--", *files],
-                env=env_for_commits,
-            )
-        except subprocess.CalledProcessError as exc:
-            stderr = (exc.stderr or "").strip()
-            is_hook = "hook" in stderr.lower() or "pre-commit" in stderr.lower()
-            emit_event(
-                "error", "execute.commit.failed",
-                group=gid, index=idx, total=total, stderr=stderr,
-            )
-
-            rollback_ok, rollback_err = _perform_rollback(rollback_state)
-
-            payload: dict[str, Any] = {
-                "status": "failed",
-                "code": "HOOK_BLOCKED" if is_hook else "COMMIT_FAILED",
-                "failed_group": {
-                    "id": gid, "index": idx, "total": total,
-                    "message": message, "files": files,
-                },
-                "git_stderr": stderr,
+        message = str(group["message"])
+        commit_paths = _expand_commit_paths(group.get("files", []), entries)
+        current_head, empty_now = _current_head()
+        expected_tree, build_err = _build_group_index(
+            group_index,
+            head_exists=not empty_now,
+            commit_paths=commit_paths,
+            snapshot_index=snapshot_index,
+        )
+        if build_err is not None or expected_tree is None:
+            rollback_ok, rollback_err = _perform_rollback(head_before, len(created))
+            session["state"] = STATE_FAILED
+            session["failure_code"] = build_err.get("code") if build_err else "GROUP_INDEX_BUILD_FAILED"
+            _save_session(temp_dir, session)
+            emit_result({
+                "status": "failed", "code": session["failure_code"], "detail": build_err,
+                "failed_group": {"id": gid, "index": idx, "total": total},
                 "commits_done": created,
-                "rollback": {
-                    "ok": rollback_ok,
-                    "reverted_count": len(created),
-                    "head_restored_to": head_before,
-                    "head_was_empty": head_was_empty,
-                    "error": rollback_err,
-                },
-            }
+                "rollback": {"ok": rollback_ok, "reverted_count": len(created), "head_restored_to": head_before, "error": rollback_err},
+                "session_state": STATE_FAILED,
+            })
+            return EXIT_ROLLBACK_FAILED if not rollback_ok else EXIT_COMMIT_FAILED
 
-            # Option A: --confirm always cleans the temp dir, success OR failure.
-            cleaned = _cleanup_temp_dir(temp_dir)
-            payload["temp_cleaned"] = cleaned
-
-            emit_result(payload)
+        commit_env = dict(commit_env_base)
+        commit_env["GIT_INDEX_FILE"] = str(group_index)
+        commit_res = run_git(["commit", "-m", message], env=commit_env, check=False)
+        if commit_res.returncode != 0:
+            stderr = (commit_res.stderr or "").strip()
+            is_hook = "hook" in stderr.lower() or "pre-commit" in stderr.lower() or "commit-msg" in stderr.lower()
+            rollback_ok, rollback_err = _perform_rollback(head_before, len(created))
+            session["state"] = STATE_FAILED
+            session["failure_code"] = "HOOK_BLOCKED" if is_hook else "COMMIT_FAILED"
+            _save_session(temp_dir, session)
+            emit_result({
+                "status": "failed", "code": session["failure_code"],
+                "failed_group": {"id": gid, "index": idx, "total": total, "message": message, "files": commit_paths},
+                "git_stderr": stderr, "commits_done": created,
+                "rollback": {"ok": rollback_ok, "reverted_count": len(created), "head_restored_to": head_before, "head_was_empty": head_was_empty, "error": rollback_err},
+                "session_state": STATE_FAILED,
+            })
             if not rollback_ok:
                 return EXIT_ROLLBACK_FAILED
             return EXIT_HOOK_BLOCKED if is_hook else EXIT_COMMIT_FAILED
 
         sha = run_git(["rev-parse", "HEAD"]).stdout.strip()
-        commit_info = {"index": idx, "group_id": gid, "sha": sha, "message": message}
-        created.append(commit_info)
-        rollback_state["commits_done"].append(commit_info)
-        emit_event("info", "execute.commit.done", group=gid, index=idx, total=total, sha=sha)
+        actual_tree = run_git(["rev-parse", "HEAD^{tree}"]).stdout.strip()
+        if actual_tree != expected_tree:
+            rollback_ok, rollback_err = _perform_rollback(head_before, len(created) + 1)
+            session["state"] = STATE_FAILED
+            session["failure_code"] = CODE_COMMIT_CONTENT_MISMATCH
+            _save_session(temp_dir, session)
+            emit_result({
+                "status": "failed", "code": CODE_COMMIT_CONTENT_MISMATCH,
+                "message": "A hook or external process changed commit content; the batch was rolled back.",
+                "failed_group": {"id": gid, "index": idx, "total": total},
+                "expected_tree": expected_tree, "actual_tree": actual_tree,
+                "commits_done": created,
+                "rollback": {"ok": rollback_ok, "reverted_count": len(created) + 1, "head_restored_to": head_before, "error": rollback_err},
+                "session_state": STATE_FAILED,
+            })
+            return EXIT_ROLLBACK_FAILED if not rollback_ok else EXIT_COMMIT_FAILED
 
-    emit_event("info", "execute.done", count=len(created))
+        info = {"index": idx, "group_id": gid, "sha": sha, "message": message, "tree": actual_tree}
+        created.append(info)
 
-    cleaned = _cleanup_temp_dir(temp_dir)
+    # Make the real index match committed HEAD while leaving working-tree edits
+    # made after prepare untouched/uncommitted.
+    reset = run_git(["reset", "--mixed", "--quiet", "HEAD"], check=False)
+    if reset.returncode != 0:
+        rollback_ok, rollback_err = _perform_rollback(head_before, len(created))
+        session["state"] = STATE_FAILED
+        session["failure_code"] = "REAL_INDEX_RESET_FAILED"
+        _save_session(temp_dir, session)
+        emit_result({
+            "status": "failed", "code": "REAL_INDEX_RESET_FAILED", "git_stderr": (reset.stderr or "").strip(),
+            "rollback": {"ok": rollback_ok, "reverted_count": len(created), "head_restored_to": head_before, "error": rollback_err},
+            "session_state": STATE_FAILED,
+        })
+        return EXIT_ROLLBACK_FAILED if not rollback_ok else EXIT_COMMIT_FAILED
 
+    head_after, _ = _current_head()
     branch_after = _current_branch()
-    emit_result({
-        "status": "ok",
-        "commits": created,
-        "count": len(created),
-        "synchronized_timestamp": batch_ts_iso,
-        "head_before": head_before,
-        "branch": branch_after,
-        "author": _get_author(),
+    session["state"] = STATE_EXECUTED
+    session["executed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    session["executed_commits"] = created
+    session["head_after"] = head_after
+    session["branch_after"] = branch_after
+    _save_session(temp_dir, session)
+
+    verbose_payload = {
+        "status": "ok", "commits": created, "count": len(created),
+        "synchronized_timestamp": batch_ts_iso, "head_before": head_before, "head_after": head_after,
+        "branch": branch_after, "author": _get_author(),
         "remote_info": _get_remote_info(branch_after, is_empty=False),
-        "temp_cleaned": cleaned,
-        "yes_plan": args.yes_plan,
-    })
+        "temp_dir": _as_posix(temp_dir), "temp_cleaned": False,
+        "session_state": STATE_EXECUTED,
+        "snapshot_committed": True,
+    }
+    compact_commits = [
+        {k: item[k] for k in ("index", "group_id", "sha", "message") if k in item}
+        for item in created
+    ]
+    compact = {
+        "status": "ok", "commits": compact_commits, "count": len(created),
+        "synchronized_timestamp": batch_ts_iso, "branch": branch_after,
+        "remote_info": verbose_payload["remote_info"], "session_state": STATE_EXECUTED,
+    }
+    emit_for_args(args, compact, verbose_payload)
     return EXIT_OK
 
 
 # ---------------------------------------------------------------------------
-# push
+# Push / cleanup / repo mutation helpers
 # ---------------------------------------------------------------------------
 
+
 def cmd_push(args: argparse.Namespace) -> int:
-    emit_event(
-        "info", "push.start",
-        remote=args.remote, branch=args.branch, set_upstream=args.set_upstream,
-    )
+    session: Optional[dict[str, Any]] = None
+    temp_dir: Optional[Path] = Path(args.temp_dir) if args.temp_dir else None
+    if temp_dir is not None:
+        session, session_err = _load_managed_session(temp_dir)
+        if session_err is not None or session is None:
+            emit_result(session_err or _error(CODE_SESSION_INVALID, "Invalid session."))
+            return EXIT_UNMANAGED_TEMP
+        state_err = _require_state(session, [STATE_EXECUTED])
+        if state_err is not None:
+            emit_result(state_err)
+            return EXIT_INVALID_STATE
+        current_head, _ = _current_head()
+        if current_head != session.get("head_after"):
+            emit_result(_error(CODE_STALE_HEAD, "HEAD changed after execute; push refused for this session.", executed_head=session.get("head_after"), current_head=current_head))
+            return EXIT_STALE
 
     push_argv: list[str] = ["push"]
     if args.set_upstream:
         push_argv.append("--set-upstream")
     push_argv.extend([args.remote, args.branch])
-
     result = run_git(push_argv, check=False)
     stderr = (result.stderr or "").strip()
     stdout = (result.stdout or "").strip()
-
     if result.returncode != 0:
         emit_result({
-            "status": "failed",
-            "code": "PUSH_FAILED",
-            "remote": args.remote,
-            "branch": args.branch,
-            "set_upstream": args.set_upstream,
-            "git_stderr": stderr,
-            "git_stdout": stdout,
-            "exit_code": result.returncode,
+            "status": "failed", "code": "PUSH_FAILED", "remote": args.remote, "branch": args.branch,
+            "set_upstream": args.set_upstream, "git_stderr": stderr, "git_stdout": stdout,
+            "exit_code": result.returncode, **({"session_state": session["state"]} if session else {}),
         })
-        emit_event("error", "push.failed", stderr=stderr, exit_code=result.returncode)
         return EXIT_PUSH_FAILED
 
-    emit_result({
-        "status": "ok",
-        "remote": args.remote,
-        "branch": args.branch,
-        "set_upstream": args.set_upstream,
-        "git_stderr": stderr,
-        "git_stdout": stdout,
-    })
-    emit_event("info", "push.done", remote=args.remote, branch=args.branch)
+    payload: dict[str, Any] = {
+        "status": "ok", "remote": args.remote, "branch": args.branch,
+        "set_upstream": args.set_upstream, "git_stderr": stderr, "git_stdout": stdout,
+    }
+    if session is not None and temp_dir is not None:
+        session["state"] = STATE_PUSHED
+        session["pushed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        session["push"] = {"remote": args.remote, "branch": args.branch, "set_upstream": args.set_upstream}
+        _save_session(temp_dir, session)
+        payload["session_state"] = STATE_PUSHED
+        payload["temp_dir"] = _as_posix(temp_dir)
+    compact = {k: payload[k] for k in ("status", "remote", "branch", "set_upstream", "session_state") if k in payload}
+    emit_for_args(args, compact, payload)
     return EXIT_OK
 
-
-# ---------------------------------------------------------------------------
-# cleanup (manual, idempotent)
-# ---------------------------------------------------------------------------
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
     temp_dir = Path(args.temp_dir)
-    emit_event("info", "cleanup.start", path=_as_posix(temp_dir))
-
     if not temp_dir.exists():
-        emit_result({
-            "status": "noop",
-            "message": "Temp dir does not exist; nothing to clean.",
-            "path": _as_posix(temp_dir),
-        })
+        verbose_payload = {"status": "noop", "code": "SESSION_ALREADY_GONE", "message": "Session directory does not exist.", "path": _as_posix(temp_dir)}
+        emit_for_args(args, {"status": "noop", "code": "SESSION_ALREADY_GONE"}, verbose_payload)
         return EXIT_OK
-
-    cleaned = _cleanup_temp_dir(temp_dir)
-    emit_result({
-        "status": "ok" if cleaned else "partial",
-        "path": _as_posix(temp_dir),
-        "temp_cleaned": cleaned,
-    })
-    emit_event("info", "cleanup.done", cleaned=cleaned)
+    cleaned, err = _cleanup_temp_dir(temp_dir)
+    if err is not None:
+        emit_result(err)
+        return EXIT_UNMANAGED_TEMP if err.get("code") == CODE_UNMANAGED_TEMP_DIR else 1
+    verbose_payload = {"status": "ok", "path": _as_posix(temp_dir), "temp_cleaned": cleaned}
+    emit_for_args(args, {"status": "ok", "temp_cleaned": cleaned}, verbose_payload)
     return EXIT_OK
 
-
-# ---------------------------------------------------------------------------
-# set-author
-# ---------------------------------------------------------------------------
 
 def cmd_set_author(args: argparse.Namespace) -> int:
     name = args.name.strip()
     email = args.email.strip()
-    emit_event("info", "set_author.start")
-
     if not name or not email:
-        emit_result({
-            "status": "error",
-            "code": "INVALID_AUTHOR",
-            "message": "Both --name and --email must be non-empty.",
-        })
+        emit_result(_error("INVALID_AUTHOR", "Both --name and --email must be non-empty."))
         return 2
-
     run_git(["config", "user.name", name])
     run_git(["config", "user.email", email])
-
-    emit_result({
-        "status": "ok",
-        "scope": "local",
-        "author": {"name": name, "email": email},
-    })
-    emit_event("info", "set_author.done", name=name, email=email)
+    emit_result({"status": "ok", "scope": "local", "author": {"name": name, "email": email}})
     return EXIT_OK
 
-
-# ---------------------------------------------------------------------------
-# create-branch
-# ---------------------------------------------------------------------------
 
 def cmd_create_branch(args: argparse.Namespace) -> int:
     name = args.name.strip()
-    emit_event("info", "create_branch.start", name=name)
-
     if not name:
-        emit_result({
-            "status": "error",
-            "code": "INVALID_NAME",
-            "message": "Branch name is empty.",
-        })
+        emit_result(_error("INVALID_NAME", "Branch name is empty."))
         return EXIT_BRANCH_INVALID
-
     fmt = run_git(["check-ref-format", "--branch", name], check=False)
     if fmt.returncode != 0:
-        emit_result({
-            "status": "error",
-            "code": "INVALID_NAME",
-            "name": name,
-            "message": "Invalid git branch name.",
-            "git_stderr": (fmt.stderr or "").strip(),
-        })
+        emit_result(_error("INVALID_NAME", "Invalid git branch name.", git_stderr=(fmt.stderr or "").strip()))
         return EXIT_BRANCH_INVALID
-
-    exists = run_git(
-        ["show-ref", "--verify", "--quiet", f"refs/heads/{name}"],
-        check=False,
-    )
+    exists = run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{name}"], check=False)
     if exists.returncode == 0:
-        emit_result({
-            "status": "error",
-            "code": "BRANCH_EXISTS",
-            "name": name,
-            "message": f"Branch `{name}` already exists.",
-        })
+        emit_result(_error("BRANCH_EXISTS", f"Branch `{name}` already exists.", name=name))
         return EXIT_BRANCH_EXISTS
-
     co = run_git(["checkout", "-b", name], check=False)
     if co.returncode != 0:
-        emit_result({
-            "status": "error",
-            "code": "CHECKOUT_FAILED",
-            "name": name,
-            "git_stderr": (co.stderr or "").strip(),
-            "exit_code": co.returncode,
-        })
+        emit_result(_error("CHECKOUT_FAILED", "Could not create branch.", name=name, git_stderr=(co.stderr or "").strip(), exit_code=co.returncode))
         return EXIT_CHECKOUT_FAILED
-
-    emit_result({
-        "status": "ok",
-        "branch": name,
-    })
-    emit_event("info", "create_branch.done", name=name)
+    emit_result({"status": "ok", "branch": name})
     return EXIT_OK
 
 
-# ---------------------------------------------------------------------------
-# unstage
-# ---------------------------------------------------------------------------
-#
-# The agent owns `.gitignore` editing (reads it, decides patterns, writes
-# changes via its filesystem tools). This subcommand only performs the
-# deterministic git op of removing paths from the index — `git rm --cached`.
-# After unstaging, the agent re-runs `collect` to refresh the plan.
-
 def cmd_unstage(args: argparse.Namespace) -> int:
-    paths: list[str] = [p for p in args.path if p]
-    emit_event("info", "unstage.start", count=len(paths))
-
+    paths = [p for p in args.path if p]
     if not paths:
-        emit_result({
-            "status": "error",
-            "code": "NO_PATHS",
-            "message": "Pass at least one --path.",
-        })
+        emit_result(_error("NO_PATHS", "Pass at least one --path."))
         return 2
-
     unstaged: list[str] = []
     failed: list[dict[str, str]] = []
-
     for path in paths:
         rm = run_git(["rm", "--cached", "--quiet", "--", path], check=False)
         if rm.returncode != 0:
             failed.append({"path": path, "git_stderr": (rm.stderr or "").strip()})
-            emit_event(
-                "warn", "unstage.failed",
-                path=path, stderr=(rm.stderr or "").strip(),
-            )
-            continue
-        unstaged.append(path)
-
-    emit_result({
-        "status": "ok" if not failed else "partial",
-        "unstaged": unstaged,
-        "failed": failed,
-    })
-    emit_event(
-        "info", "unstage.done",
-        unstaged=len(unstaged), failed=len(failed),
-    )
+        else:
+            unstaged.append(path)
+    emit_result({"status": "ok" if not failed else "partial", "unstaged": unstaged, "failed": failed})
     return EXIT_OK
 
 
 # ---------------------------------------------------------------------------
-# CLI wiring
+# CLI
 # ---------------------------------------------------------------------------
+
+
+def _add_plan_policy_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--allowed-types", type=str, default=",".join(ALLOWED_TYPES_DEFAULT))
+    parser.add_argument("--max-length", type=int, default=MAX_MESSAGE_LENGTH_DEFAULT)
+
+
+def _add_result_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--verbose-result", action="store_true",
+        help="Emit diagnostic/internal result fields; default output is compact for agent context efficiency.",
+    )
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="commit_tool",
-        description=(
-            "Agent-native semantic commit orchestrator. "
-            "The agent writes a plan into the temp dir returned by `collect`; "
-            "this tool validates and commits atomically with synchronized "
-            "timestamps, then wipes the temp dir."
-        ),
+        description="Deterministic semantic commit orchestrator with immutable approved snapshots.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Exit codes:\n"
-            "  0   success\n"
-            "  2   invalid CLI arguments\n"
-            "  10  not a git repository\n"
-            "  11  merge/rebase/cherry-pick/revert in progress\n"
-            "  12  working tree clean (informational)\n"
-            "  20  plan validation failed\n"
-            "  30  commit failed; rollback performed\n"
-            "  31  rollback failed; manual intervention required\n"
-            "  40  hook blocked the commit\n"
-            "  50  push failed\n"
-            "  60  create-branch: invalid branch name\n"
-            "  61  create-branch: branch already exists\n"
-            "  62  create-branch: checkout failed\n"
+            "  0 success\n  10 not a repository\n  11 git operation in progress\n"
+            "  12 nothing to commit\n  20 invalid plan\n  21 stale snapshot/plan\n"
+            "  22 invalid session state\n  23 unmanaged temp directory\n  24 snapshot error\n"
+            "  30 commit failed (rollback attempted)\n  31 rollback failed\n"
+            "  40 hook blocked commit\n  50 push failed\n"
+            "  60 invalid branch\n  61 branch exists\n  62 checkout failed\n"
         ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True, metavar="subcommand")
 
-    sp_pre = sub.add_parser(
-        "preflight",
-        help="Check repo validity, ongoing ops, empty repo, clean tree.",
-    )
-    sp_pre.set_defaults(func=cmd_preflight)
+    sp = sub.add_parser("preflight")
+    _add_result_args(sp)
+    sp.set_defaults(func=cmd_preflight)
 
-    sp_prep = sub.add_parser(
-        "prepare",
-        help=(
-            "Preflight + collect (no diffs by default) + auto commit plan + "
-            "validate in one shot. Preferred agent entry."
-        ),
-    )
-    sp_prep.add_argument(
-        "--no-add", action="store_true",
-        help="Skip implicit `git add -A` (same as collect).",
-    )
-    sp_prep.add_argument(
-        "--max-files", type=int, default=0,
-        help=(
-            "Cap diff generation (default: 0 = no diffs). Pass a positive "
-            "value only when the agent needs diff files for message tuning."
-        ),
-    )
-    sp_prep.add_argument(
-        "--max-diff-lines-per-file", type=int,
-        default=MAX_DIFF_LINES_PER_FILE_DEFAULT,
-        help=f"Unified-diff context lines per file (default: {MAX_DIFF_LINES_PER_FILE_DEFAULT}).",
-    )
-    sp_prep.add_argument(
-        "--allowed-types", type=str, default=",".join(ALLOWED_TYPES_DEFAULT),
-        help="Comma-separated allowed commit types.",
-    )
-    sp_prep.add_argument(
-        "--max-length", type=int, default=MAX_MESSAGE_LENGTH_DEFAULT,
-        help=f"Max total commit message length (default: {MAX_MESSAGE_LENGTH_DEFAULT}).",
-    )
-    sp_prep.set_defaults(func=cmd_prepare)
+    sp = sub.add_parser("prepare", help="Preflight + git add -A + immutable snapshot + auto plan + validate.")
+    _add_result_args(sp)
+    sp.add_argument("--no-add", action="store_true", help="Existing compatibility escape hatch: skip implicit git add -A.")
+    sp.add_argument("--max-files", type=int, default=0)
+    sp.add_argument("--max-diff-lines-per-file", type=int, default=MAX_DIFF_LINES_PER_FILE_DEFAULT)
+    _add_plan_policy_args(sp)
+    sp.set_defaults(func=cmd_prepare)
 
-    sp_col = sub.add_parser(
-        "collect",
-        help=(
-            "Stage everything, create a per-invocation OS temp dir, and "
-            "enumerate staged files with truncated diffs."
-        ),
-    )
-    sp_col.add_argument(
-        "--max-files", type=int, default=MAX_FILES_DEFAULT,
-        help=(
-            "Cap the number of files for which a diff is generated "
-            f"(default: {MAX_FILES_DEFAULT}). The full staged-file list "
-            "(path + status) is always returned regardless of this value."
-        ),
-    )
-    sp_col.add_argument(
-        "--max-diff-lines-per-file", type=int,
-        default=MAX_DIFF_LINES_PER_FILE_DEFAULT,
-        help=f"Unified-diff context lines per file (default: {MAX_DIFF_LINES_PER_FILE_DEFAULT}).",
-    )
-    sp_col.add_argument(
-        "--no-add", action="store_true",
-        help=(
-            "Skip the implicit `git add -A`. Use when the caller has already "
-            "staged the files they want committed and wants to preserve that "
-            "selection. Default behavior (without this flag) stages everything."
-        ),
-    )
-    sp_col.set_defaults(func=cmd_collect)
+    sp = sub.add_parser("collect", help="Stage all by default and create an immutable snapshot session.")
+    _add_result_args(sp)
+    sp.add_argument("--no-add", action="store_true")
+    sp.add_argument("--max-files", type=int, default=MAX_FILES_DEFAULT)
+    sp.add_argument("--max-diff-lines-per-file", type=int, default=MAX_DIFF_LINES_PER_FILE_DEFAULT)
+    sp.set_defaults(func=cmd_collect)
 
-    sp_val = sub.add_parser(
-        "validate",
-        help="Validate <temp-dir>/commit-plan.json against staged files.",
-    )
-    sp_val.add_argument(
-        "--temp-dir", required=True, type=str,
-        help="Path returned by `collect` in the `temp_dir` field.",
-    )
-    sp_val.add_argument(
-        "--allowed-types", type=str, default=",".join(ALLOWED_TYPES_DEFAULT),
-        help="Comma-separated allowed commit types.",
-    )
-    sp_val.add_argument(
-        "--max-length", type=int, default=MAX_MESSAGE_LENGTH_DEFAULT,
-        help=f"Max total commit message length (default: {MAX_MESSAGE_LENGTH_DEFAULT}).",
-    )
-    sp_val.add_argument(
-        "--skip-staging-check", action="store_true",
-        help="Skip cross-checking plan files against the current staging area.",
-    )
-    sp_val.set_defaults(func=cmd_validate)
+    sp = sub.add_parser("validate", help="Validate plan + current snapshot freshness.")
+    _add_result_args(sp)
+    sp.add_argument("--temp-dir", required=True)
+    sp.add_argument("--skip-staging-check", action="store_true", help="Validate plan against manifest without comparing current index; execute never skips freshness.")
+    _add_plan_policy_args(sp)
+    sp.set_defaults(func=cmd_validate)
 
-    sp_exe = sub.add_parser(
-        "execute",
-        help=(
-            "Commit groups atomically with synchronized timestamps. "
-            "With --confirm, the temp dir is wiped on success or failure."
-        ),
-    )
-    sp_exe.add_argument(
-        "--temp-dir", required=True, type=str,
-        help="Path returned by `collect` in the `temp_dir` field.",
-    )
-    sp_exe.add_argument(
-        "--confirm", action="store_true",
-        help="Actually perform commits. Without this flag, runs as a dry run.",
-    )
-    sp_exe.add_argument(
-        "--natural-timestamps", action="store_true",
-        help="Let git assign a fresh timestamp per commit (default: synchronized).",
-    )
-    sp_exe.add_argument(
-        "--yes-plan", action="store_true",
-        help=(
-            "Commit using staging-manifest.json from prepare/collect instead of "
-            "re-reading the index. Required on the default path after prepare."
-        ),
-    )
-    sp_exe.set_defaults(func=cmd_execute)
+    sp = sub.add_parser("plan-update", help="Atomically update and validate commit-plan.json; never edit the plan file directly.")
+    _add_result_args(sp)
+    sp.add_argument("--temp-dir", required=True)
+    sp.add_argument("--plan-json", help="Complete replacement plan as JSON.")
+    sp.add_argument("--plan-file", help="Complete replacement plan as JSON file path.")
+    sp.add_argument("--message", action="append", help="Reword one group as ID=message; repeatable.")
+    _add_plan_policy_args(sp)
+    sp.set_defaults(func=cmd_plan_update)
 
-    sp_psh = sub.add_parser(
-        "push",
-        help=(
-            "Push a branch to a remote. Never passes --no-verify. "
-            "Use --set-upstream when the branch has no upstream yet."
-        ),
-    )
-    sp_psh.add_argument(
-        "--remote", required=True, type=str,
-        help="Remote name (e.g. `origin`).",
-    )
-    sp_psh.add_argument(
-        "--branch", required=True, type=str,
-        help="Local branch name to push.",
-    )
-    sp_psh.add_argument(
-        "--set-upstream", action="store_true",
-        help="Pass `-u` so the local branch tracks <remote>/<branch> from now on.",
-    )
-    sp_psh.set_defaults(func=cmd_push)
+    sp = sub.add_parser("approve", help="Bind user approval to the current plan hash + immutable snapshot.")
+    _add_result_args(sp)
+    sp.add_argument("--temp-dir", required=True)
+    _add_plan_policy_args(sp)
+    sp.set_defaults(func=cmd_approve)
 
-    sp_cln = sub.add_parser(
-        "cleanup",
-        help="Remove a temp dir returned by `collect`. Idempotent.",
-    )
-    sp_cln.add_argument(
-        "--temp-dir", required=True, type=str,
-        help="Path to remove (must be the one returned by `collect`).",
-    )
-    sp_cln.set_defaults(func=cmd_cleanup)
+    sp = sub.add_parser("execute", help="Commit approved groups from the frozen index snapshot.")
+    _add_result_args(sp)
+    sp.add_argument("--temp-dir", required=True)
+    sp.add_argument("--confirm", action="store_true")
+    sp.add_argument("--natural-timestamps", action="store_true")
+    sp.add_argument("--yes-plan", action="store_true", help="Compatibility flag; managed sessions always execute the frozen approved plan.")
+    _add_plan_policy_args(sp)
+    sp.set_defaults(func=cmd_execute)
 
-    sp_auth = sub.add_parser(
-        "set-author",
-        help=(
-            "Set local repo `user.name` / `user.email`. "
-            "Touches only `.git/config`, never the global git config."
-        ),
-    )
-    sp_auth.add_argument("--name", required=True, type=str, help="Author name.")
-    sp_auth.add_argument("--email", required=True, type=str, help="Author email.")
-    sp_auth.set_defaults(func=cmd_set_author)
+    sp = sub.add_parser("push", help="Push a branch; optionally advance an executed session to pushed.")
+    _add_result_args(sp)
+    sp.add_argument("--remote", required=True)
+    sp.add_argument("--branch", required=True)
+    sp.add_argument("--set-upstream", action="store_true")
+    sp.add_argument("--temp-dir", help="Managed executed session; when supplied, successful push transitions it to `pushed`.")
+    sp.set_defaults(func=cmd_push)
 
-    sp_br = sub.add_parser(
-        "create-branch",
-        help=(
-            "Validate a branch name, refuse if it already exists, then "
-            "`git checkout -b <name>`. Never pushes."
-        ),
-    )
-    sp_br.add_argument("--name", required=True, type=str, help="Branch name to create.")
-    sp_br.set_defaults(func=cmd_create_branch)
+    sp = sub.add_parser("cleanup", help="Safely remove only a managed git-commit session directory.")
+    _add_result_args(sp)
+    sp.add_argument("--temp-dir", required=True)
+    sp.set_defaults(func=cmd_cleanup)
 
-    sp_un = sub.add_parser(
-        "unstage",
-        help=(
-            "Remove paths from the index via `git rm --cached`. The agent "
-            "owns `.gitignore` editing — this only performs the git op."
-        ),
-    )
-    sp_un.add_argument(
-        "--path", action="append", required=True, type=str,
-        help="Path to unstage (repeat for multiple).",
-    )
-    sp_un.set_defaults(func=cmd_unstage)
+    sp = sub.add_parser("set-author", help="Set repository-local user.name and user.email.")
+    _add_result_args(sp)
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--email", required=True)
+    sp.set_defaults(func=cmd_set_author)
 
+    sp = sub.add_parser("create-branch", help="Create a validated local branch; never pushes.")
+    _add_result_args(sp)
+    sp.add_argument("--name", required=True)
+    sp.set_defaults(func=cmd_create_branch)
+
+    sp = sub.add_parser("unstage", help="Remove selected paths from the index via git rm --cached.")
+    _add_result_args(sp)
+    sp.add_argument("--path", action="append", required=True)
+    sp.set_defaults(func=cmd_unstage)
     return parser
 
 
@@ -1590,26 +1733,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         return args.func(args)
     except FileNotFoundError as exc:
-        emit_event("error", "unhandled.git_not_found", error=str(exc))
-        emit_result({
-            "status": "error",
-            "code": "GIT_NOT_INSTALLED",
-            "message": "git executable not found in PATH.",
-        })
+        emit_result(_error("GIT_NOT_INSTALLED", "git executable not found in PATH.", detail=str(exc)))
         return 1
     except subprocess.CalledProcessError as exc:
-        emit_event(
-            "error", "unhandled.git_error",
+        emit_result(_error(
+            "GIT_COMMAND_FAILED", "A git command failed unexpectedly.",
             argv=exc.cmd, exit_code=exc.returncode,
             stderr=(exc.stderr or "").strip() if isinstance(exc.stderr, str) else None,
-        )
-        emit_result({
-            "status": "error",
-            "code": "GIT_COMMAND_FAILED",
-            "argv": exc.cmd,
-            "exit_code": exc.returncode,
-            "stderr": (exc.stderr or "").strip() if isinstance(exc.stderr, str) else None,
-        })
+        ))
         return 1
 
 

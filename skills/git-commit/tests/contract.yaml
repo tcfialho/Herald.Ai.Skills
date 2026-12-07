@@ -53,15 +53,15 @@ items:
 
   - id: G-07
     kind: judge
-    severity: major
+    severity: critical
     scope: focused
-    rule: "The commit plan is presented with author/branch meta lines, one group section per commit with a blockquoted message and a Status|File table, and line counts."
+    rule: "Before approval is requested, the complete validated commit plan is visibly presented with author/branch meta lines, every group, every file, blockquoted messages, Status|File tables, and line counts; no truncation or summary may replace it."
 
   - id: G-08
     kind: judge
-    severity: major
+    severity: critical
     scope: focused
-    rule: "Menus render as a numbered list appended to the same chat message that carries the full plan/report (fallback mode), never replacing it."
+    rule: "The commit-approval menu is a numbered list appended to the same normal chat message as the complete plan; structured AskQuestion, menu-only approval prompts, prior-turn plans, truncation, or summaries do not satisfy the gate."
 
   - id: G-09
     kind: judge
@@ -145,3 +145,9 @@ items:
     severity: major
     scope: focused
     rule: "After an adjustment option (3-6) completes, the plan is re-displayed with the approval menu before anything is committed — the flow never jumps straight to execute."
+
+  - id: G-20
+    kind: judge
+    severity: critical
+    scope: focused
+    rule: "After validate or any adjustment (3-6), the assistant must stop after displaying the complete plan + approval menu and wait for the user's next turn; it never calls approve/execute in the same turn that first displays that plan."

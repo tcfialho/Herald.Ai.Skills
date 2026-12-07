@@ -1,22 +1,21 @@
 # git-commit — push UX
 
-Runs after `execute --confirm` succeeds; the success payload (`branch`, `remote_info`, `ahead`) drives everything.
+After successful execute, keep the session until push/no-push resolves. Push only through `commit_tool.py push`, only after explicit approval, never retry automatically.
 
-- Menu **option 2** → no prompt: push immediately via Selection rules, then the after-push block.
-- Menu **option 1** → the prompt below.
-- `has_remote: false` → no prompt at all; the flow already ended at the commit report.
+## Destination
 
-Push only through `commit_tool.py push`, only after explicit approval (option 2 counts), and **never retry a failed push automatically**.
+- upstream → use it;
+- no upstream + one remote → `<remote>/<branch>`, with `--set-upstream`;
+- no upstream + multiple remotes → ask which returned remote;
+- no remote → skip push.
 
-## Selection rules
+The approval shortcut “commit and push” exists only for an unambiguous destination. Never invent names.
 
-- **Remote**: `remote_info.upstream_remote`; else `remotes[0].name` (usually `origin`). Multiple remotes and no upstream → add one option per remote to the prompt — never invent a name.
-- **Branch**: always the `branch` from the previous payload.
-- `--set-upstream`: pass when `has_upstream: false`.
+Command: `push --remote <r> --branch <b> [--set-upstream] --temp-dir <t>`.
 
-## Prompt — with upstream
+## UI
 
-Chat message (context only — never inside `AskQuestion`):
+With upstream:
 
 ```markdown
 # 📦 git-commit
@@ -26,11 +25,9 @@ Chat message (context only — never inside `AskQuestion`):
 `<branch>` → `<upstream>` · **<ahead> commits** ahead · behind **<behind>**
 ```
 
-When `ahead`/`behind` is absent, render just `` `<branch>` → `<upstream>` `` — never invent zeros.
+Omit unavailable counts. Ask: `Push these commits now?` → push / skip.
 
-AskQuestion: `prompt` = `Push these commits now?` · options = `Push to <upstream>`, `Skip (I'll push manually later)`.
-
-## Prompt — without upstream
+One remote, no upstream:
 
 ```markdown
 # 📦 git-commit
@@ -40,66 +37,10 @@ AskQuestion: `prompt` = `Push these commits now?` · options = `Push to <upstrea
 `<branch>` will be pushed to `<remote>/<branch>` (new upstream).
 ```
 
-AskQuestion: `prompt` = `Push and set upstream?` · options = `Push to <remote>/<branch>`, `Skip (I'll push manually later)`. Call `push` with `--set-upstream`.
+Multiple remotes: show `# 📦 git-commit` + `## Push?` + ``<branch>` has no upstream. Choose a remote.`; one option per returned remote + Skip.
 
-Fallback without AskQuestion: append the numbered list (`1. Push…`, `2. Skip…`) to the same chat message.
+Success: `## ✅ Pushed` + ``<branch>` → `<remote>/<branch>`` → cleanup.
 
-## After push — success
+Failure: `## ❌ Push failed`, destination, verbatim `git_stderr` code block → cleanup; no retry.
 
-Already-tracked branch:
-
-```markdown
-# 📦 git-commit
-
-## ✅ Pushed
-
-`<branch>` → `<upstream>` · **<N> commits** pushed
-```
-
-`<N>` = `remote_info.ahead` from the `execute` payload (pre-push value); drop the segment if unavailable.
-
-New branch / first-time upstream:
-
-```markdown
-# 📦 git-commit
-
-## ✅ Pushed
-
-`<branch>` → `<remote>/<branch>` · new branch · upstream set
-```
-
-Never echo `git_stderr` on success — the SHAs were already reported and the URL may carry embedded credentials.
-
-## After push — failure
-
-```markdown
-# 📦 git-commit
-
-## ❌ Push failed
-
-`<branch>` → `<remote>/<branch>`
-
-\`\`\`
-<git_stderr verbatim>
-\`\`\`
-
-### Suggested remediation
-
-<one short paragraph inferred from git_stderr>
-```
-
-The verbatim `git_stderr` is essential — always include it, but redact credentials first (`To https://user:token@host/…` → `To https://<redacted>@host/…`). Typical remediations:
-
-- Non-fast-forward (`! [rejected] … (fetch first)`): `git fetch <remote>` then `git rebase <remote>/<branch>` in a shell; rerun the skill.
-- Auth / credentials: re-authenticate (`gh auth login`, `git credential fill`, …); rerun.
-- Protected branch / policy rejection: open a pull request instead.
-
-## After push — skipped
-
-```markdown
-# 📦 git-commit
-
-## ⚠️ Push skipped
-
-Commits stay local on `<branch>`. Push manually with `git push <remote> <branch>` when ready.
-```
+Skip: `## ⚠️ Push skipped` + `Commits stay local on <branch>.` → cleanup.

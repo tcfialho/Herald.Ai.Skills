@@ -1,0 +1,15 @@
+/* Identidade da aplicação mapeada. Preencha com os tokens REAIS do design system dela
+   (cores, fontes, raios, motivo-assinatura). Veja references/identity.md. */
+/* @font-face / @import das fontes da aplicação (de preferência servidas pela própria aplicação). */
+:root {
+  --bg: #07080D;                 /* superfície escura da aplicação (ou a cor de fundo dela escurecida) */
+  --surface: #111;               /* fundo atrás de cada tela enquanto carrega */
+  --t1: rgba(255,255,255,.92); --t2: rgba(255,255,255,.6); --t3: rgba(255,255,255,.4);
+  --glass: rgba(18,20,30,.55); --line: rgba(255,255,255,.08);
+  --display: Georgia, serif;     /* fonte de título da aplicação (ou a mais expressiva dela) */
+  --ui: system-ui, sans-serif;   /* fonte de texto da aplicação */
+  --mono: ui-monospace, monospace;
+  --title-gradient: linear-gradient(100deg, #fff, #ccc);  /* gradiente/cor da marca para o nome gigante */
+  --motif-bg: none;              /* padrão de fundo com o motivo-assinatura (ex.: grade de hexágonos) */
+  --screen-radius: 32px;         /* raio da moldura das telas (mobile 32 / desktop 16) */
+}

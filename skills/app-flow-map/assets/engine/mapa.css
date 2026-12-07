@@ -1,0 +1,159 @@
+/* Estrutura do mapa (genérica). Cores, fontes e motivo da aplicação ficam em theme.css. */
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--motif-bg, none), var(--bg); color: var(--t1); font-family: var(--ui); -webkit-font-smoothing: antialiased; }
+body::after { /* grão fino */
+  content: ''; position: fixed; inset: 0; pointer-events: none; opacity: .035; z-index: 50;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+#viewport { position: fixed; inset: 0; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; } /* navegar nunca seleciona texto */
+#viewport .st-label, #viewport .sec, #viewport .cover, #viewport .callout { cursor: inherit; }
+body[data-blocked]::before { content: var(--blocked-text, 'Abra o mapa no modo demonstração: com o backend real as telas usariam a sua sessão.');
+  position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 40px; text-align: center; font-size: 22px; background: #07080D; }
+#viewport.is-panning, #viewport.is-panning * { cursor: grabbing !important; }
+#world { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
+#rails, #links, #stubs { position: absolute; overflow: visible; left: 0; top: 0; width: 1px; height: 1px; }
+#links { pointer-events: none; z-index: 1; } /* só as áreas .link-hit recebem hover */ /* conexões passam por trás das telas */
+#stubs { pointer-events: none; z-index: 4; } /* só o trecho do botão até a borda fica na frente */
+#screens { position: absolute; left: 0; top: 0; z-index: 2; }
+#overlays { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; }
+#texts { position: absolute; left: 0; top: 0; z-index: 3; pointer-events: none; } /* nomes e títulos ficam por cima das conexões */
+
+
+/* Trilhos */
+.rail { fill: none; stroke-width: 10; stroke-linecap: round; stroke-linejoin: round; transition: opacity .3s; cursor: pointer; }
+.rail-hit { fill: none; stroke: transparent; stroke-width: 40; cursor: pointer; }
+.pulse { fill: none; stroke-width: 6; stroke-linecap: round; stroke-dasharray: 2 340; opacity: .9; animation: flow 4s linear infinite; pointer-events: none; filter: blur(1px); }
+@keyframes flow { to { stroke-dashoffset: -342; } }
+.station { transition: opacity .3s; }
+.station circle { stroke-width: 5; }
+
+/* Telas */
+.screen { position: absolute; border-radius: var(--screen-radius, 32px); overflow: hidden; border: 1px solid var(--line);
+  background: var(--surface, #111); box-shadow: 0 40px 90px rgba(0,0,0,.7), 0 0 30px -18px var(--glow); transition: transform .35s cubic-bezier(.2,.7,.2,1), box-shadow .35s, opacity .3s; }
+.screen:hover { transform: translateY(-4px); box-shadow: 0 50px 110px rgba(0,0,0,.75), 0 0 80px -6px var(--glow); }
+.screen iframe { border: 0; display: block; pointer-events: none; position: absolute; inset: 0; transition: opacity .4s; }
+.screen iframe.is-warming { opacity: 0; } /* a cópia só aparece depois do setup; até lá fica a foto */
+.screen img.snap { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.screen.is-loading::before { content: 'carregando…'; position: absolute; inset: 0; display: grid; place-items: center; color: var(--t3); font: 20px var(--mono); }
+.screen .shield { position: absolute; inset: 0; cursor: zoom-in; } /* sempre por cima: a tela é vitrine viva, não interativa */
+.screen.is-live { outline: 2px solid var(--glow); outline-offset: 6px; box-shadow: 0 50px 110px rgba(0,0,0,.75), 0 0 80px -6px var(--glow); }
+/* Brilho: discreto parado; forte só no hover e na tela em uso (foco). */
+
+/* Textos do canvas */
+.st-label { position: absolute; text-align: center; }
+.st-name, .st-meta { width: fit-content; margin: 0 auto; padding: 0 10px; background: var(--bg); border-radius: 8px; } /* recorta a linha que passa atrás */
+.st-name { font-size: 26px; font-weight: 600; letter-spacing: -.01em; }
+.st-meta, .mono { font-family: var(--mono); font-size: 16px; letter-spacing: .14em; text-transform: uppercase; color: var(--t3); }
+.st-meta { margin-top: 6px; }
+.sec { position: absolute; width: 820px; }
+.sec-num { position: absolute; left: -30px; top: -180px; font-family: var(--display); font-size: 420px; line-height: 1; color: transparent; -webkit-text-stroke: 3px var(--watermark, rgba(255,255,255,.2)); }
+.sec-title { position: relative; padding-right: .2em; font-family: var(--display); font-style: italic; font-size: 150px; line-height: .9; margin: 0; letter-spacing: -.02em; }
+.sec-goal { position: relative; font-size: 40px; color: var(--t2); margin: 18px 0 14px; max-width: 820px; }
+.sec .mono { position: relative; font-size: 20px; }
+
+/* Capa */
+.cover { position: absolute; width: 1500px; }
+.cover-title { display: flex; align-items: center; gap: 48px; }
+.cover-logo svg { display: block; width: 300px; height: 300px; }
+.cover h1 { padding: 0 .25em .12em 0; /* fontes script/itálicas passam da caixa; sem folga o gradiente corta a última letra */ font-family: var(--display); font-style: italic; font-weight: 400; font-size: 380px; line-height: .8; margin: 0; letter-spacing: -.03em;
+  background: var(--title-gradient); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.cover p { font-size: 48px; color: var(--t2); margin: 24px 0 40px; max-width: 1100px; }
+.bento { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px; }
+.bento div { border: 1px solid var(--line); border-radius: 28px; padding: 28px; background: rgba(255,255,255,.03); }
+.bento b { display: block; font-family: var(--display); font-size: 110px; font-weight: 400; line-height: 1; }
+.bento span { font-family: var(--mono); font-size: 20px; letter-spacing: .14em; text-transform: uppercase; color: var(--t2); }
+
+/* Conexões finas, halos, callouts */
+.link { fill: none; stroke-width: 1.5; }
+.link.modal { stroke-dasharray: 1 6; stroke-linecap: round; stroke-width: 2.5; animation: dots-march 1.2s linear infinite; }
+@keyframes dots-march { to { stroke-dashoffset: -14; } } /* os próprios pontos andam rumo ao destino */
+.link-flow.modal { stroke-dasharray: 1 69; animation: dots-white 6s linear infinite; } /* 1 a cada 10 pontos fica branco e anda junto */
+@keyframes dots-white { to { stroke-dashoffset: -70; } }
+.link.erro { stroke-width: 2.5; } /* erro = cor coral, traço cheio: só a janela usa traço quebrado */
+.pill { position: absolute; display: flex; width: max-content; max-width: var(--pill-max, 250px); min-height: 44px; box-sizing: border-box; align-items: center; gap: 7px; line-height: 1.15;
+  padding: 7px 13px 7px 10px; border-radius: 22px; /* fica bonito com 1 ou 2 linhas */ background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  border: 1px solid rgba(255,255,255,.12); font-size: 20px; color: var(--t1); }
+.pill { pointer-events: auto; cursor: pointer; transition: border-color .2s, background .2s; }
+.pill:hover { border-color: var(--c); background: color-mix(in srgb, var(--c) 18%, var(--glass)); }
+.screen.is-target { animation: arrive 1.4s ease-out; }
+@keyframes arrive { 0%, 60% { outline: 3px solid var(--glow); outline-offset: 10px; } 100% { outline: 3px solid transparent; outline-offset: 18px; } }
+/* Hover numa conexão: ela acende (mais grossa, com fluxo), o botão de origem e a tela de destino; o resto fica como está. */
+.link-flow { fill: none; stroke: #fff; stroke-width: 4.5; stroke-linecap: round; stroke-dasharray: 1 160; animation: link-flow 2.6s linear infinite; opacity: .95; pointer-events: none; } /* branco: na cor da linha fina some */
+@keyframes link-flow { to { stroke-dashoffset: -161; } }
+.link-hit { fill: none; stroke: transparent; stroke-width: 18; pointer-events: stroke; cursor: pointer; }
+#links .link-hit { pointer-events: stroke; }
+.link.is-hot { stroke-width: 4; } /* hover só engrossa: o traço (cheio/pontilhado/tracejado) é o significado, não muda */
+.link.is-hot.modal { stroke-width: 5; }
+.link-flow.is-hot { stroke-width: 6; opacity: 1; }
+.halo.is-hot { border-width: 3px; opacity: 1; animation: none; }
+.pill.is-hot { border-color: var(--c); background: color-mix(in srgb, var(--c) 22%, var(--glass)); }
+.screen.is-hot { outline: 3px solid var(--glow); outline-offset: 10px; }
+.pill svg { width: 18px; height: 18px; stroke: var(--c); fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.pill.erro { border-color: rgba(255,107,107,.5); }
+/* Halo discreto: só um anel fino que respira (sem brilho espalhado, que vira caixa leitosa sobre a tela). */
+.halo { position: absolute; border-radius: 12px; border: 1.5px solid var(--c); animation: halo 2.4s ease-in-out infinite; }
+@keyframes halo { 0%, 100% { opacity: .35; } 50% { opacity: .9; } }
+.callout { position: absolute; width: 220px; font-size: 18px; line-height: 1.35; color: var(--t2); }
+.callout-dot { position: absolute; width: 9px; height: 9px; border-radius: 50%; background: #fff; transform: translate(-50%, -50%); box-shadow: 0 0 12px #fff; }
+.callout-line { position: absolute; height: 1px; background: rgba(255,255,255,.45); }
+
+/* Destaque de jornada */
+body.hl .screen:not(.on-hl), body.hl .rail:not(.on-hl), body.hl .station:not(.on-hl), body.hl .st-label:not(.on-hl),
+body.hl .link:not(.on-hl), body.hl .link-flow:not(.on-hl), body.hl .pill:not(.on-hl), body.hl .halo:not(.on-hl) { opacity: .25; }
+
+/* Legenda */
+#legend { position: fixed; left: 24px; bottom: 24px; z-index: 60; width: 290px; padding: 20px 22px; border-radius: 24px;
+  background: var(--glass); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border: 1px solid rgba(255,255,255,.1); font-size: 14px; }
+#legend h2 { font-family: var(--mono); font-size: 11px; letter-spacing: .18em; text-transform: uppercase; color: var(--t3); margin: 0 0 12px; font-weight: 500; }
+#legend .ln { display: flex; align-items: center; gap: 12px; padding: 5px 0; cursor: pointer; color: var(--t1); }
+#legend .ln i { width: 34px; height: 8px; border-radius: 8px; background: var(--c); }
+#legend .sym { display: flex; align-items: center; gap: 12px; padding: 4px 0; color: var(--t2); }
+#legend .sym svg { width: 34px; height: 18px; overflow: visible; }
+#legend .keys { margin-top: 14px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,.08); color: var(--t3); font-family: var(--mono); font-size: 11px; letter-spacing: .08em; line-height: 1.9; }
+#legend kbd { font-family: var(--mono); padding: 1px 6px; border-radius: 6px; border: 1px solid rgba(255,255,255,.18); color: var(--t1); }
+
+/* Tour */
+#tour { position: fixed; right: 28px; bottom: 28px; z-index: 60; width: 380px; padding: 24px 26px; border-radius: 26px;
+  background: var(--glass); backdrop-filter: blur(22px); -webkit-backdrop-filter: blur(22px); border: 1px solid rgba(255,255,255,.12); box-shadow: 0 0 60px -20px var(--c); }
+#tour .step { font-family: var(--mono); font-size: 12px; letter-spacing: .16em; text-transform: uppercase; color: var(--c); }
+#tour h3 { font-family: var(--display); font-style: italic; font-weight: 400; font-size: 46px; margin: 6px 0 8px; line-height: 1; }
+#tour p { margin: 6px 0; color: var(--t2); font-size: 15px; }
+#tour p b { color: var(--t1); font-weight: 500; }
+
+/* Vitrine */
+/* Isométrico em 2D (sem camadas 3D: 20 iframes em 3D esgotam a GPU). --z empilha em profundidade. */
+body.vitrine .screen { transform: translate(var(--z), calc(var(--z) * -0.6)) rotate(-30deg) skewX(30deg) scaleY(.86); box-shadow: -30px 40px 70px rgba(0,0,0,.8), 0 0 30px -14px var(--glow); }
+body.vitrine .screen.is-live { transform: none; }
+/* Na vitrine ficam só as telas sobre os trilhos (as conexões finas não acompanham a inclinação). */
+body.vitrine #links, body.vitrine #stubs, body.vitrine #overlays { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse, .link-flow { display: none; }
+  .link.modal { animation: none; }
+  .halo { animation: none; }
+  .screen, .screen:hover { transition: none; }
+}
+@media print {
+  @page { size: 1189mm 841mm; margin: 0; }
+  body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  #legend, #tour { display: none; }
+}
+
+/* Botão de atualizar as fotos (canto de cima à direita) */
+#refresh { position: fixed; top: 20px; right: 24px; z-index: 60; font: 600 14px var(--ui); color: var(--t1); padding: 10px 16px; border-radius: 999px;
+  background: var(--glass); backdrop-filter: blur(20px); border: 1px solid rgba(255,255,255,.14); cursor: pointer; }
+#refresh:hover:not(:disabled) { border-color: rgba(255,255,255,.4); }
+#refresh:disabled { color: var(--t2); cursor: progress; }
+/* Legenda minimizável: recolhida mostra só o título */
+#legend h2 { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#legend .lg-min { font: 600 16px var(--mono); line-height: 1; color: var(--t2); background: none; border: 1px solid rgba(255,255,255,.16); border-radius: 8px; width: 26px; height: 22px; cursor: pointer; }
+#legend .lg-min:hover { color: var(--t1); border-color: rgba(255,255,255,.4); }
+#legend.is-min { width: auto; padding: 12px 16px; }
+#legend.is-min > :not(h2) { display: none; }
+#legend.is-min h2 { margin: 0; }
+
+/* Legenda: ícones das pílulas (mesmo desenho e cor das pílulas do mapa) */
+#legend h2.sub { margin-top: 16px; }
+#legend .sym.ico { display: flex; align-items: center; gap: 12px; }
+#legend .pill-ico { width: 34px; display: flex; justify-content: center; }
+#legend .pill-ico svg { width: 18px; height: 18px; fill: none; stroke: var(--t1); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }

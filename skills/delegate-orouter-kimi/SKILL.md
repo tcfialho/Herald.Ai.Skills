@@ -16,13 +16,13 @@ Use Kimi as a read-only second opinion through the local `orouter` utility. Trea
 3. Run this skill's `scripts/delegate.sh` with the prompt by stdin or arguments:
 
 ```bash
-printf '%s\n' "$prompt" | ~/.claude/skills/delegate-orouter-kimi/scripts/delegate.sh
+printf '%s\n' "$prompt" | ~/.codex/skills/delegate-orouter-kimi/scripts/delegate.sh
 ```
 
 or:
 
 ```bash
-~/.claude/skills/delegate-orouter-kimi/scripts/delegate.sh "Review this plan: ..."
+~/.codex/skills/delegate-orouter-kimi/scripts/delegate.sh "Review this plan: ..."
 ```
 
 4. Compare Kimi's answer with local evidence. Use it to sharpen the final answer, but do not blindly adopt unverified claims.

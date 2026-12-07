@@ -212,3 +212,6 @@ __marimo__/
 # Added by git-commit skill
 .claude/
 skills/skill-test/usage.json
+
+# Material que fica só nas máquinas (não publicar)
+skills/chatgpt-imagegen/references/projetos/

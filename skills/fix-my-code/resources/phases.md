@@ -41,6 +41,12 @@ phase_1:
 ```yaml
 phase_2:
   actions:
+    - runtime_lab_gate:
+        when_required_ANY:
+          - 'Symptom is slowness, stutter, freeze, flicker, jitter, or resource usage'
+          - 'Symptom is intermittent or depends on load, time, or order'
+          - 'Symptom crosses processes, devices, or services and no stack trace localizes it'
+        action: 'FIRST action of this phase: read [runtime-lab.md](runtime-lab.md) and apply it through Phases 2-6. Skip when an error message or stack trace localizes the defect.'
     - create_matrix: 'Build: hypothesis_id | root_class | hypothesis | evidence_for (with source_class per entry) | evidence_against | falsification_test | falsification_evidence | confidence [0-1] | status. Classes: code, config, dependency, data, infra, integration, process.'
     - validate_matrix: 'Verify columns and status rules per evidence_matrix_contract.'
     - verify_changes: 'git log --oneline -10, git diff HEAD~3. Focus: deps, config, infra.'
@@ -255,7 +261,7 @@ phase_5:
 
 ```yaml
 phase_6:
-  trigger: 'Fix verification failed (validation artifact still shows wrong result OR suite regressed) OR new evidence contradicts root cause'
+  trigger: 'Fix verification failed (validation artifact still shows wrong result OR suite regressed) OR the user still perceives the symptom OR new evidence contradicts root cause'
   premise: 'Fix failed ≠ root cause wrong. First compare error before vs after and classify. Do NOT patch blindly without new evidence.'
   classify_failure:
     same_error:
@@ -270,6 +276,12 @@ phase_6:
         - 'Partial progress — original cause likely correct but incomplete. Mark previous root cause status=supported_partial.'
         - 'Investigate the new error as a delta. Scope Phase 2 to the new symptom; do NOT reopen the full matrix.'
         - 'New cause may be a downstream layer exposed by removing the first one.'
+    residual_symptom:
+      definition: 'The validation artifact now passes, but the user still perceives all or part of the symptom.'
+      action:
+        - 'Treat the report as evidence. The artifact is blind to that part of the symptom, or there is a second independent defect.'
+        - 'Symptom reduced → keep the first root cause supported. Symptom unchanged → downgrade it to supported_partial: the artifact proved a defect, not this symptom.'
+        - 'Open a new matrix row for the remaining symptom and measure closer to where the user perceives it.'
     build_or_suite_regression:
       definition: 'Tests not related to the original bug regressed, OR compilation/build broke, OR linter/typechecker now reports new issues.'
       action:
@@ -278,7 +290,7 @@ phase_6:
         - 'Do NOT reopen RCA of the original cause — it remains supported.'
   status_values_added: { supported_partial: 'Cause was correct but did not fully explain the failure; an additional layer or contributor exists.' }
   escalation: 'After 3 iterations total (any category): report what is established vs unknown, request specific missing info from user.'
-  anti_patterns: ['Patch blindly after fix failure without classifying same_error / different_error / build_or_suite_regression']
+  anti_patterns: ['Patch blindly after fix failure without classifying same_error / different_error / residual_symptom / build_or_suite_regression']
 ```
 
 ## Operational Policies

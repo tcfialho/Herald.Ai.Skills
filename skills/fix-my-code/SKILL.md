@@ -69,11 +69,11 @@ workflow:
   output_reference: 'As the FIRST action of Phase 4, read [output-contract.md](resources/output-contract.md) for the exact report format, quality criteria, and output skeleton.'
   phase_summaries:
     phase_1: 'Discovery: context, severity (P0/P1 → containment per activation_rules), sources, repo, topology map when symptom does not localize.'
-    phase_2: 'Evidence: hypothesis matrix, symptom boundary + reality gate, evidence ladder, reproduction + baseline, probes with paired teardown, temporal correlation.'
+    phase_2: 'Evidence: runtime_lab_gate (slowness/flicker/intermittent/multi-process → resources/runtime-lab.md), hypothesis matrix, symptom boundary + reality gate, evidence ladder, reproduction + baseline, probes with paired teardown, temporal correlation.'
     phase_3: 'Fault tree (OR/AND + 5 Whys), score hypotheses, deliberate root cause selection when competitors exist.'
     phase_4: 'Read output contract, produce validation artifact, internal 5-Whys on fix, emit report, request confirmation when applicable.'
     phase_5: 'After explicit confirmation only: implement, pass binding validation gate + regression gate, add preventive controls.'
-    phase_6: 'On failure: classify same_error | different_error | build_or_suite_regression, act per classification, escalate after 3 iterations.'
+    phase_6: 'On failure: classify same_error | different_error | residual_symptom | build_or_suite_regression, act per classification, escalate after 3 iterations.'
 ```
 
 ## Guardrails
@@ -110,5 +110,5 @@ success_gate:
       - 'Rollback path validated when applicable'
       - 'Preventive control implemented per implementation criteria, or listed as recommendation if criteria not met'
       - '.temp/ cleaned'
-      - 'On fix failure: classified as same_error / different_error / build_or_suite_regression with prescribed Phase 6 action applied'
+      - 'On fix failure: classified as same_error / different_error / residual_symptom / build_or_suite_regression with prescribed Phase 6 action applied'
 ```

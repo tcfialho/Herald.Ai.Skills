@@ -696,8 +696,49 @@ def _collect_diff(path: str, unified_lines: int) -> tuple[str, int]:
     return text, len(text.splitlines())
 
 
+def _stage_only(paths: list[str]) -> Optional[dict[str, Any]]:
+    """Stage exactly the files in `paths`. Refuse directories and a dirty index."""
+    malformed = [p for p in paths if not p.strip() or p.startswith("/") or os.path.normpath(p).replace(os.sep, "/") != p
+                 or p == "." or p.split("/")[0] == ".."]
+    if malformed:
+        return _error("ONLY_PATH_INVALID", "--only takes plain repo-relative file paths.", invalid_paths=malformed)
+    specs = [f":(top,literal){p}" for p in paths]
+    touched = run_git(
+        ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", *specs], check=False)
+    if touched.returncode != 0:
+        return _error("ONLY_PATH_INVALID", "Invalid path for --only.", git_stderr=touched.stderr.strip())
+    expanded = sorted({line[3:] for line in touched.stdout.split("\0") if line} - set(paths))
+    if expanded:
+        return _error(
+            "ONLY_PATH_INVALID", "--only takes repo-relative files, not directories; name each file.",
+            unnamed_paths=expanded,
+        )
+    before = run_git(["diff", "--cached", "--name-only", "--no-renames", "-z"]).stdout
+    requested = run_git(["diff", "--cached", "--name-only", "--no-renames", "-z", "--", *specs]).stdout
+    foreign = sorted({p for p in before.split("\0") if p} - {p for p in requested.split("\0") if p})
+    if foreign:
+        return _error(
+            "ONLY_INDEX_NOT_CLEAN",
+            "The index already holds changes outside the requested paths; nothing was staged.",
+            foreign_paths=foreign,
+        )
+    # A real `git add` with one ignored path fails but still stages the others; the dry run does not.
+    added = run_git(["add", "--dry-run", "-A", "--", *specs], check=False)
+    if added.returncode == 0:
+        added = run_git(["add", "-A", "--", *specs], check=False)
+    if added.returncode != 0:
+        return _error("ONLY_PATH_INVALID", "Could not stage the requested paths.", git_stderr=added.stderr.strip())
+    return None
+
+
 def _collect_core(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    if args.no_add:
+    only = getattr(args, "only", None)
+    if only:
+        only_err = _stage_only(only)
+        if only_err is not None:
+            return EXIT_PLAN_INVALID, only_err
+        emit_event("info", "collect.staged_only", count=len(only))
+    elif args.no_add:
         emit_event("info", "collect.skip_add", reason="--no-add")
     else:
         run_git(["add", "-A"])
@@ -707,7 +748,7 @@ def _collect_core(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not entries:
         return EXIT_WORKING_TREE_CLEAN, {
             "status": "clean", "code": "WORKING_TREE_CLEAN",
-            "message": "Nothing is staged after `git add -A`." if not args.no_add else "Nothing is staged.",
+            "message": "Nothing is staged." if (args.no_add or only) else "Nothing is staged after `git add -A`.",
         }
 
     repo, repo_err = _repo_identity()
@@ -1038,6 +1079,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         emit_result(preflight)
         return pre_code
     collect_args = argparse.Namespace(
+        only=args.only,
         no_add=args.no_add,
         max_files=args.max_files,
         max_diff_lines_per_file=args.max_diff_lines_per_file,
@@ -1652,7 +1694,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("prepare", help="Preflight + git add -A + immutable snapshot + auto plan + validate.")
     _add_result_args(sp)
-    sp.add_argument("--no-add", action="store_true", help="Existing compatibility escape hatch: skip implicit git add -A.")
+    stage = sp.add_mutually_exclusive_group()
+    stage.add_argument("--no-add", action="store_true", help="Existing compatibility escape hatch: skip implicit git add -A.")
+    stage.add_argument("--only", action="append", metavar="PATH", help="Stage only this repo-relative path (repeatable) instead of git add -A.")
     sp.add_argument("--max-files", type=int, default=0)
     sp.add_argument("--max-diff-lines-per-file", type=int, default=MAX_DIFF_LINES_PER_FILE_DEFAULT)
     _add_plan_policy_args(sp)

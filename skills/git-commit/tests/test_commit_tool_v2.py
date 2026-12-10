@@ -131,6 +131,45 @@ class RepoCase(unittest.TestCase):
         self.assertIn(weird, names)
         tool(self.repo, "cleanup", "--temp-dir", t)
 
+    def test_only_stages_just_the_requested_paths(self):
+        (self.repo / "base.txt").write_text("wanted\n", encoding="utf-8")
+        (self.repo / "gone.txt").write_text("x\n", encoding="utf-8")
+        git(self.repo, "add", "gone.txt")
+        git(self.repo, "commit", "-qm", "chore: add gone")
+        (self.repo / "gone.txt").unlink()
+        (self.repo / "stray.log").write_text("junk\n", encoding="utf-8")
+        _, prep = tool(self.repo, "prepare", "--only", "base.txt", "--only", "gone.txt")
+        self.assertEqual(sorted(e["path"] for e in prep["staged_files"]), ["base.txt", "gone.txt"])
+        t = prep["temp_dir"]
+        gid = prep["plan"]["groups"][0]["id"]
+        files = [e["path"] for e in prep["staged_files"]]
+        tool(self.repo, "plan-update", "--temp-dir", t, "--plan-json", json.dumps(
+            {"version": 1, "groups": [{"id": gid, "message": "fix: update base", "files": files}]}))
+        tool(self.repo, "approve", "--temp-dir", t)
+        tool(self.repo, "execute", "--temp-dir", t, "--confirm")
+        self.assertEqual(git(self.repo, "status", "--porcelain").stdout, "?? stray.log\n")
+        tool(self.repo, "cleanup", "--temp-dir", t)
+
+    def test_only_refuses_foreign_index_and_bad_path(self):
+        (self.repo / "base.txt").write_text("wanted\n", encoding="utf-8")
+        rc, out = tool(self.repo, "prepare", "--only", "missing.txt", check=False)
+        self.assertEqual((rc, out["code"]), (20, "ONLY_PATH_INVALID"))
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").stdout, "")
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "new.py").write_text("x\n", encoding="utf-8")
+        (self.repo / ".git" / "info" / "exclude").write_text("*.log\n", encoding="utf-8")
+        (self.repo / "ignored.log").write_text("x\n", encoding="utf-8")
+        for bad in (["src"], ["."], [""], ["../x"], ["base.txt", "missing.txt"], ["base.txt", "ignored.log"]):
+            rc, out = tool(self.repo, "prepare", *[a for p in bad for a in ("--only", p)], check=False)
+            self.assertEqual((rc, out["code"]), (20, "ONLY_PATH_INVALID"), bad)
+            self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").stdout, "", bad)
+        (self.repo / "other.txt").write_text("already staged\n", encoding="utf-8")
+        git(self.repo, "add", "other.txt")
+        rc, out = tool(self.repo, "prepare", "--only", "base.txt", check=False)
+        self.assertEqual((rc, out["code"]), (20, "ONLY_INDEX_NOT_CLEAN"))
+        self.assertEqual(out["foreign_paths"], ["other.txt"])
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only").stdout, "other.txt\n")
+
     def test_state_transitions_through_push(self):
         remote = self.root / "origin.git"
         run(["git", "init", "--bare", "-q", str(remote)], self.root)

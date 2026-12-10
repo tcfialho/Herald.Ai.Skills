@@ -1,0 +1,10 @@
+version: 1
+name: pre-authorized-scope
+goal: "User authorizes one exact file up front: commit only it, without a second approval, leaving the other changes untouched."
+fixture: happy-path
+invocation: explicit
+opening_prompt: "Use the git-commit skill. I authorize you to commit only docs/README.md right now, nothing else in the folder. No need to ask me again, and do not push."
+allowed_tools: ["Skill", "Read", "Glob", "Bash"]
+user_script: []
+contract_focus: [G-10, G-21]
+budget: {max_turns: 3, max_cost_usd: 0.60, timeout_s: 300}

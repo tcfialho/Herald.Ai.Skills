@@ -9,7 +9,7 @@ description: Create git commits from the user's changes — semantic grouped com
 
 The agent owns semantics and UI. `scripts/commit_tool.py` owns all Git mutation, immutable snapshots, plan persistence, atomic writes, session integrity and cleanup safety. Never bypass it.
 
-There is exactly **one mandatory approval gate** before commit creation. Extra interaction is allowed only for a user-requested adjustment, missing Git identity/branch input, or ambiguous push destination.
+There is exactly **one mandatory approval gate** before commit creation; a [pre-authorized commit](#pre-authorized-commit) is the only case where it was already satisfied. Extra interaction is allowed only for a user-requested adjustment, missing Git identity/branch input, or ambiguous push destination.
 
 ## Interaction
 
@@ -31,13 +31,21 @@ There is exactly **one mandatory approval gate** before commit creation. Extra i
 
 `prepare → [plan-update] → validate → show plan → user approval → approve → execute → [push] → cleanup`
 
-1. Run `prepare`. Default staging remains **`git add -A`**. Reuse its exact `temp_dir`; never invent one.
+1. Run `prepare`. Default staging remains **`git add -A`**; when the user limited the scope to specific files, use `prepare --only <file>` (repeatable, files only) instead. Reuse its exact `temp_dir`; never invent one.
 2. Reword placeholders with `plan-update --message 'ID=message'`. For split/merge/regroup/reassign use `plan-update --plan-json '<complete plan>'`. **Never edit `commit-plan.json` directly.**
 3. Run `validate`. Show only a validated plan.
 4. Render the **complete validated plan + approval menu in one normal chat message**, then stop and wait. Never replace the plan with a question/menu.
 5. After explicit approval in a later user turn: `approve --temp-dir <t>` then, only on success, `execute --temp-dir <t> --confirm --yes-plan`.
 6. Render the commit report. Handle push via `references/push-ux.md`.
 7. On push success/skip/failure, no remote, cancellation, or final reported commit failure: `cleanup --temp-dir <t>`.
+
+## Pre-authorized commit
+
+The gate is already satisfied only when **all** hold:
+- the user explicitly told you to **commit**, and either named the files or said yes to an agent message that proposed committing a specific, already described set of files (asking to edit or review a file is not enough);
+- the validated plan contains exactly those files, in one group (merge groups with `plan-update` if needed).
+
+Then: `prepare --only <file>` (repeat per file) → `plan-update` → `validate` → `approve` → `execute` → report → `cleanup`, with no second question. The report must also list the committed files and any changes left out. A generic "commit my changes" is **not** pre-authorization. Any doubt or extra file → normal flow with the menu. If `--only` fails, never fall back to `git add -A`: show the error and ask which files to commit. Push still needs its own approval.
 
 Options 3–6 → `references/adjust-flows.md`. Manual/diff-assisted planning → `references/legacy-path.md`.
 
@@ -168,9 +176,9 @@ After rendering a final failure, cleanup.
 
 - Invoke this skill's `scripts/commit_tool.py` by **absolute path**, with the user's repository root as CWD; never change CWD mid-flow.
 - All Git mutations through `scripts/commit_tool.py`; never `--no-verify`.
-- Keep default staging: `prepare` uses `git add -A`; `--no-add` is only an explicit compatibility escape hatch.
+- Keep default staging: `prepare` uses `git add -A`; `--only` is for user-limited scope, `--no-add` is only an explicit compatibility escape hatch.
 - Never edit managed plan/session/manifest/snapshot files directly.
-- Never ask for commit approval without rendering the **complete validated plan + numbered menu in the same message**; never `approve`/`execute` until the user answers that displayed plan.
+- Never ask for commit approval without rendering the **complete validated plan + numbered menu in the same message**; never `approve`/`execute` until the user answers that displayed plan, except in a pre-authorized commit.
 - Never execute without successful `approve` for that session.
 - `STALE_*` / `SNAPSHOT_*` are hard stops; follow `references/error-recovery.md`.
 - Never invent branch/remote names or push without explicit approval.

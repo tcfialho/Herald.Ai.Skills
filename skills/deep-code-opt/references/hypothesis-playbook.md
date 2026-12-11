@@ -13,6 +13,7 @@ Antes da Rodada 1 (e novamente após cada rodada com ganhos relevantes), meça o
   2. **Dados / Memória / Alocações / GC**: alocações em hot path, cópias desnecessárias, cache misses (L1D/LLC), layout de dados (AoS vs SoA), pressão de GC.
   3. **Concorrência / I/O / Rede / Serialização**: lock contention, chamadas I/O ou queries N+1 sem batching, serialização/parsing redundante, bloqueio do event loop.
   4. **CPU Escalar / Vetorização / Microarquitetura**: chamadas indiretas/PLT, branches imprevisíveis, ausência de auto-vetorização SIMD, divisões/trigonometria repetidas.
+- Se o uso de CPU não explicar a lentidão, descubra se o programa está trabalhando, esperando ou girando à toa antes de formular hipóteses.
 
 ---
 
@@ -61,7 +62,7 @@ Para cada hipótese `R<rodada>H<hipotese>`, registre via `skillgate.py hyp-add`:
 - `confirm_json`: (obrigatório se `ACEITO`) JSON da bateria de confirmação, também com `WIN`
 - `delta_pct`: variação pareada medida (%)
 - `decision`: `ACEITO` ou `REJEITADO`
-- `reason`: mecanismo físico/técnico do resultado
+- `reason`: mecanismo físico/técnico do resultado (sem prova, registre como hipótese, não como causa)
 
 **Preservação exata do campeão (sem `git checkout`):** como commits são opt-in, a árvore de trabalho pode conter edições prévias do usuário e hipóteses já aceitas sem commit. Por isso, use sempre [`scripts/hyp_snapshot.sh`](../scripts/hyp_snapshot.sh):
 1. **Antes de editar** para a hipótese `<ID>`: `bash scripts/hyp_snapshot.sh save <ID> <artifacts_dir> <arquivos_alvo> [arquivos_novos_ainda_inexistentes]` (grava revisão + SHA-256 + cópia exata do campeão imediatamente anterior).

@@ -45,7 +45,7 @@ Identifique o alvo na Fase 1 e leia **apenas** o perfil correspondente em `profi
 ### Fase 1: Alvo, Harness, Calibração A/A e Baseline (*As-Is*)
 1. **Especificar o experimento** em `phase1/experiment.json`: `{"profile": "<perfil>", "has_build_step": true|false, "primary_metric": "...", "direction": "lower|higher", "guards": {"p95_ms": "lower", "fps": "higher"}, "correctness": "sha256|tolerance:<v>", "expected_gain_pct": <ganho plausível em %>}`. O harness deve emitir na última linha um JSON com `metric`, `sha256` do **resultado** (não do stdout com tempos) e `guards` (veja [`references/stats-protocol.md`](references/stats-protocol.md)).
 2. **Backup *pristine***: salvar cópia ou referência imutável do artefato original + SHA-256 em `phase1/backup_manifest.txt`.
-3. **Preflight & Harness**: rodar `scripts/preflight.py --profile <perfil>` e construir o harness calibrado para `10–40 s` (limite rígido `<= 60 s` de medição, excluindo compilação/preparo).
+3. **Preflight & Harness**: rodar `scripts/preflight.py --profile <perfil>` e construir o harness calibrado para `10–40 s` (limite rígido `<= 60 s` de medição, excluindo compilação/preparo). **Teste o teste primeiro**: antes de medir, confirme que o harness funciona e dá resultado coerente.
 4. **Plano enxuto**: gerar `phase1/test_plan.md` (com `PLAN_SHA256`) e auditar excesso de testes (via modelo independente ou revisão estruturada) salvando `phase1/test_budget_audit.md` com o mesmo `PLAN_SHA256` e `VERDICT: LEAN`.
 5. **Calibração A/A e *As-Is***: executar `bench_compare.py --mode aa` (`phase1/aa.json`) para medir ruído e MDE, e `--mode asis` (`phase1/asis.json`) para o marco zero.
 

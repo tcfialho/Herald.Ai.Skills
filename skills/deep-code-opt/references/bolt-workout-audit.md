@@ -28,7 +28,7 @@ Antes de acionar o `perf record`, o driver compila um documento `workout_manifes
 ---
 
 ### Passo 2: Auditoria Adversarial (Executada pelo Juiz Independente)
-Um modelo independente do Driver analisa o manifesto e o script de carga sob as seguintes 6 checagens:
+Um modelo independente do Driver analisa o manifesto e o script de carga sob as seguintes 7 checagens:
 
 | # | Checagem de Auditoria | Critério de Aceitação |
 | :--- | :--- | :--- |
@@ -36,8 +36,9 @@ Um modelo independente do Driver analisa o manifesto e o script de carga sob as 
 | **2** | **Não-Trivialidade de Dados** | Nenhum cenário de treino utiliza dados triviais (ex: imagens de cor sólida ou vetores repetitivos de zeros) que provoquem ramos degenerados no branch predictor. |
 | **3** | **Distribuição de Amostras** | Nenhum cenário concentra desproporcionalmente mais de 40% das amostras LBR do perfil sem justificativa de domínio. |
 | **4** | **Densidade Estatística** | O perfil de treino atinge densidade suficiente para decisões robustas do ext-tsp (mínimo de $50.000$ amostras LBR, conferido pelo `bolt_pipeline.sh`; abaixo disso só com `BOLT_MIN_SAMPLES` justificado no `bolt_report.md`). |
-| **5** | **Identificação de Pontos Cegos** | Identificação explícita de modos especiais ou caminhos raros mas relevantes do domínio (ex: streaming progressivo, formatos alternativos, fallbacks frequentes). |
-| **6** | **Integridade de Baseline** | O comparativo pré/pós BOLT utiliza rigorosamente o binário com o mesmo compilador e flags (ThinLTO), sem contaminação externa. |
+| **5** | **Proibição de Reuso e de Perfil Ocioso (Anti-Idle)** | **NUNCA reaproveitar** `.fdata`, `.perf.data`, `.profdata` ou `.gcda` de outro binário/build (`SHA-256`, e `Build-ID` quando presente, idênticos) e **NUNCA perfilar processo parado**. Exigir ciclo ativo (`subir → conectar/alimentar carga → warmup → gravar LBR → encerrar`), contador de trabalho correlacionado à janela (`> 0`), top símbolos não dominados por espera (`epoll_wait`/`poll`/`futex`/`nanosleep` `<= 50%`) e `stale <= 5%`. O aviso `Nx more samples` dispara auditoria de fração no DSO alvo (`perf report --sort dso`): carga ociosa → **FAIL**; trabalho provado com share `< 10%` no alvo → registrar **teto de Amdahl** e recomendar BOLT na `.so` dominante. Nunca declarar ganho só por `-dyno-stats` — exigir runtime real ABBA/BAAB. |
+| **6** | **Identificação de Pontos Cegos** | Identificação explícita de modos especiais ou caminhos raros mas relevantes do domínio (ex: streaming progressivo, formatos alternativos, fallbacks frequentes). |
+| **7** | **Integridade de Baseline** | O comparativo pré/pós BOLT utiliza rigorosamente o binário com o mesmo compilador e flags (ThinLTO), sem contaminação externa. |
 
 ---
 

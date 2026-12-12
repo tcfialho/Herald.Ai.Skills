@@ -8,7 +8,7 @@ class T(unittest.TestCase):
         import re; s.d=s.h+'/.claude/projects/'+re.sub('[^A-Za-z0-9]','-',os.path.realpath(s.p)); os.makedirs(s.d)
     def msg(s,proj,x,t='2026-01-01T00:00:00'): return json.dumps({'type':'user','cwd':os.path.realpath(proj),'timestamp':t,'message':{'content':x}},ensure_ascii=False)
     def grava(s,n,ls,fim='\n'): Path(s.d,n+'.jsonl').write_text('\n'.join(ls)+fim)
-    def run_(s,*a): return subprocess.run([sys.executable,'-B',S,*a],cwd=s.p,env={**os.environ,'HOME':s.h,'MEMORIA_PROJETO':'','MEMORIA_LOG':'','MEMORIA_EXCLUIR':''},capture_output=True,text=True)
+    def run_(s,*a): return subprocess.run([sys.executable,'-B',S,*a],cwd=s.p,env={**os.environ,'HOME':s.h,'USERPROFILE':s.h,'MEMORIA_PROJETO':'','MEMORIA_LOG':'','MEMORIA_EXCLUIR':''},capture_output=True,text=True)
     def test_slug_colidente(s):
         s.grava('1',[s.msg(s.p,'perfil alfa MEU')]); s.grava('2',[s.msg(s.q,'perfil alfa VIZINHO')])
         for c in (['buscar','perfil'],['recentes'],['abrir','claude:2:1']): s.assertNotIn('VIZINHO',s.run_(*c).stdout)
@@ -194,6 +194,29 @@ class T3(T):
         s.assertIn('sessoes=0',s.run_('recentes','--antes','2025-12-31').stdout)
         s.assertNotEqual(s.run_('recentes','--antes','absurdo').returncode,0)
 
+    def test_normalizacao_unicode(s):
+        import runpy, sys, unicodedata
+        from unittest.mock import patch
+        with patch.object(sys, 'path', [str(Path(S).resolve().parent), *sys.path]):
+            normalizar = runpy.run_path(S)['norm']
+        # Todas as categorias Unicode, incluindo marcas fora do bloco latino.
+        for inicio in range(0, 0x110000, 4096):
+            texto = ''.join(map(chr, range(inicio, inicio + 4096)))
+            original = unicodedata.normalize('NFD', texto.lower())
+            s.assertEqual(normalizar(texto), ''.join(c for c in original if not unicodedata.combining(c)))
+        s.grava('1', [s.msg(s.p, 'REVISÃO em ação, K e İ')])
+        for termo in ('revisa\u0303o', 'acao', 'k e i'):
+            s.assertIn('REVISÃO', s.run_('buscar', termo).stdout)
+
+    def test_mascara_url_e_contagem(s):
+        s.grava('1', [s.msg(s.p, 'HTTPS://a:exemplo@host https://b:outro@host senha=terceiro')])
+        r = s.run_('abrir', 'claude:1:1')
+        s.assertEqual(r.returncode, 0)
+        s.assertIn('trechos_mascarados=3', r.stdout)
+        s.assertEqual(r.stdout.count('[SEGREDO]'), 3)
+        for valor in ('exemplo', 'outro', 'terceiro'):
+            s.assertNotIn(valor, r.stdout)
+
     def test_mascara_antes_da_saida_e_do_corte(s):
         amostras=['AIza'+'Z'*35,'SERVICE_ACCESS_TOKEN=prefixoCredencialExemplo98','Bearer sufixoEXEMPLO_123',
                   'Authorization: Basic YWJjOmRlZg==','senha="exemplo separado"',
@@ -212,7 +235,7 @@ class T3(T):
         secreto='credencial-de-exemplo-5566'
         s.grava('1',[s.msg(s.p,'Não use Authorization: Bearer '+secreto)])
         r=subprocess.run([sys.executable,'-B',S,'buscar','Bearer',secreto],cwd=s.p,
-                         env={**os.environ,'HOME':s.h,'MEMORIA_PROJETO':'','MEMORIA_LOG':str(log)},
+                         env={**os.environ,'HOME':s.h,'USERPROFILE':s.h,'MEMORIA_PROJETO':'','MEMORIA_LOG':str(log)},
                          capture_output=True,text=True,check=True)
         s.assertNotIn(secreto,r.stdout)
         s.assertNotIn(secreto,log.read_text())

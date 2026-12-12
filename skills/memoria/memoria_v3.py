@@ -15,16 +15,20 @@ REGRA=re.compile(r'\b(revog\w*|revoqu\w*|revoke\w*|supersed\w*|proibid\w*|nunca|
 REVISAO=re.compile(r'\b(?:revog\w*|revoqu\w*|revoke\w*|supersed\w*)\b')
 INJETADO_CLAUDE=('<task-notification','<local-command-stdout','<local-command-caveat','<system-reminder')  # texto injetado pelo harness, nao fala do usuario
 INJETADO=('<codex_internal_context','<environment_context>','<user_instructions>','<permissions','<skill>','# AGENTS.md instructions')
+URL_COM_CREDENCIAL = re.compile(r'(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@')
 SEGREDOS=(
     re.compile(r'-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)', re.DOTALL),
     re.compile(r'\b(?:sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[A-Za-z0-9_-]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16}|xox[baprs]-[A-Za-z0-9-]{12,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{12,})\b'),
     re.compile(r'(?i)\bauthorization\b["\']?\s*[:=]\s*["\']?(?:Bearer|Basic)\s+[^\s,;"\'}]+'),
     re.compile(r'(?i)\bBearer[ \t]+[A-Za-z0-9._~+/=-]+'),
     re.compile(r'(?i)\b(?:authorization|(?:[A-Za-z][A-Za-z0-9]*[_-]){0,8}(?:senha|password|passwd|token|(?:api[_-]?)?key|secret))\b["\']?\s*[:=]\s*(?:"[^"\n]+"|\'[^\'\n]+\'|[^\s,;"\'}]+)'),
-    re.compile(r'(?i)\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@'),
+    URL_COM_CREDENCIAL,
 )
 def mascarar(texto):
     for padrao in SEGREDOS:
+        # Ambos são literais obrigatórios da URL, mesmo com IGNORECASE.
+        if padrao is URL_COM_CREDENCIAL and ('://' not in texto or '@' not in texto):
+            continue
         texto,contagem=padrao.subn('[SEGREDO]',texto)
         if contagem: AVISOS['trechos_mascarados']=AVISOS.get('trechos_mascarados',0)+contagem
     return texto
@@ -32,7 +36,18 @@ def mascarar(texto):
 def avisar(k): AVISOS[k]=AVISOS.get(k,0)+1
 def tam(s): return len(s.encode())
 def corta(s,n): return s.encode()[:n].decode(errors='ignore')
-def norm(s): return ''.join(c for c in unicodedata.normalize('NFD',s.lower()) if not unicodedata.combining(c))
+NON_ASCII = re.compile(r'[^\x00-\x7f]+')
+
+def remover_marcas(match):
+    return ''.join(c for c in match[0] if not unicodedata.combining(c))
+
+def norm(s):
+    # ASCII não contém marcas combinantes. Preserve a ordem lower -> NFD.
+    minusculas = s.lower()
+    if minusculas.isascii():
+        return minusculas
+    return NON_ASCII.sub(remover_marcas, unicodedata.normalize('NFD', minusculas))
+
 def texto(c):
     if isinstance(c,str): return c
     if isinstance(c,list): return '\n'.join(texto(x.get('text') or x.get('content') or '') if isinstance(x,dict) else str(x) for x in c)

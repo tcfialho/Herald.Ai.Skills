@@ -218,7 +218,7 @@ class Codex(unittest.TestCase):
 MATRIZ = """Três formatos de histórico|local|unificacao
 Unificação e isolamento por projeto|local|unificacao slug_colidente dois_cwd
 Recentes com paginação|local|paginacao_estavel
-Busca e quatro papéis|local|unificacao
+Busca e quatro papéis|local|unificacao normalizacao_unicode
 Abertura integral por REF|local|expansao_paginada fidelidade_codex_e_truncamento
 SQLite complementar do Antigravity|local|banco_antigravity_sem_transcript
 Retomada com evidência disponível|histórico + Luna|retomada suficiente politica
@@ -241,7 +241,7 @@ Escolha ambígua em dois turnos|histórico|dois_turnos
 Quatro invocações por assunto|Codex|teto
 Quatro invocações no Antigravity revisado|Antigravity|anti
 Busca reformulada|Codex|sinonimos
-Mascaramento de credenciais|local|mascara_antes_da_saida_e_do_corte mascara_no_log_de_instrumentacao
+Mascaramento de credenciais|local|mascara_url_e_contagem mascara_antes_da_saida_e_do_corte mascara_no_log_de_instrumentacao
 Restrições de gravação|histórico + local|leitura sem_gravacao
 Sem arquivos ou logs extras|local|sem_gravacao"""
 

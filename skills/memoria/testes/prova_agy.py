@@ -23,4 +23,4 @@ if os.path.basename(sys.argv[0]) == 'memoria_v3.py':
         raise SystemExit('Sem medição independente do leitor')
     calls=[json.loads(l)['args'] for l in log.read_text().splitlines()]
     print(calls)
-    (base/'agy.json').write_text(json.dumps(dict(skill=hashlib.sha256((base.parent/'SKILL.md').read_bytes()).hexdigest(),calls=calls,answer=r.stdout[-800:]),ensure_ascii=False))
+    (base/'agy.json').write_text(json.dumps(dict(modelo=os.getenv('MODELO_AGY','gemini-4-carbon-low'),skill=hashlib.sha256((base.parent/'SKILL.md').read_bytes()).hexdigest(),calls=calls,answer=r.stdout[-800:]),ensure_ascii=False))

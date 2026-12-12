@@ -29,7 +29,11 @@ Shared with `deep-code-opt` (single source of truth, do not duplicate):
 3. **Sanity, not bit-exactness (user decision).** Small floating-point rounding differences are acceptable and expected in exchange for speed. `-ffast-math` is part of the default flags. What blocks a candidate: crash/segfault, unintended `NaN`/`Inf`, visibly broken output (blank, scrambled, corrupt buffers) or failing core tests. Only then rebuild with `-fno-math-errno -fno-trapping-math` instead of `-ffast-math`. Because outputs may differ by rounding, run `bench_compare.py` with `--skip-correctness` and check sanity separately (test suite / visual or semantic check of the output).
 4. **Hardening is inherited.** Flags are appended to the distro/project `CFLAGS`/`CXXFLAGS`/`LDFLAGS` (`_FORTIFY_SOURCE`, `-fstack-clash-protection`, `-fcf-protection`, stack protector stay). Removing any protection needs explicit user opt-in naming the flag, the target and the measured gain.
 5. **Toolchain.** Clang + LLD + ThinLTO is the default. Intel `icx`/`icpx` enters a shootout only when installed (`command -v icx` or `/opt/intel/oneapi/compiler/*/bin`). GCC only when the target does not build with Clang. Do not carry speedup numbers from one target to another.
-6. **Traces are tied to one exact binary.** A trace (`.perf.data`) and anything derived for BOLT (`.fdata`) are valid only with the ELF whose Build-ID appears in the trace. The AutoFDO `.profdata` is the input of the *next* build (Phase 3) and is discarded after it; any later step (BOLT) records a new trace on the new binary. Delete all of them at the end.
+6. **NEVER reuse profiles across binaries or builds; NEVER profile idle targets (HARD RULE).** Every trace (`.perf.data`), `.fdata`, `.prof`, `.profdata`, or `.gcda` is strictly tied to one exact binary (`SHA-256`, and `Build-ID` when present, must match). Never fall back to or reuse an older profile — fix the workload and re-capture. Profile **only** during active, representative work (`start target → connect/feed deterministic workload → warmup → record LBR during work → stop`). Before running BOLT, audit the profile:
+   - Provable work counter from the measured target/workload correlated to the trace window (`> 0` ops/frames/requests/bytes); top hot symbols are real domain work (not `epoll_wait`/`poll`/`futex`/`nanosleep` `> 50%`).
+   - `stale <= 5%` (target `0%`); report BOLT's `CFG discontinuity` diagnostic.
+   - `Nx more samples` warning is an **audit trigger**, not a blind reject: check target DSO sample share (`perf report --sort dso` / `out of range traces`). If the workload was idle/weak → **FAIL** and re-capture. If active work is proven but target DSO share `< 10%` (hot path in external `.so`), record the **Amdahl ceiling** and recommend BOLT on the dominant `.so` instead.
+   - Never declare a winner from static `-dyno-stats` alone — always validate in **real runtime ABBA/BAAB** against the non-BOLT champion. Delete all profile artifacts at the end.
 7. **BOLT is optional and needs explicit user confirmation** ("pode rodar o bolt" / `APROVO_BOLT`), after showing the champion's numbers.
 8. **Deploy is atomic and symlink-safe**, only after explicit approval: `deploy_rollback.sh --deploy <candidate> <installed_path> [--service <unit>]` (replaces the real file behind the SONAME symlink, preserves mode, verifies SHA-256, warns when a package owns the file). Rollback: `deploy_rollback.sh --rollback <installed_path> <backup_file> [--service <unit>]` (same `--service` as the deploy, so the daemon stops using the candidate), immediately, whenever the user asks ("voltar", "desfazer", "ficou mais lento").
 
@@ -101,18 +105,25 @@ LDFLAGS="$LDFLAGS -Wl,--call-graph-profile-sort=cdsort"
 
 ---
 
-## Phase 4 (Optional): LLVM BOLT — after explicit user confirmation
+## Phase 4 (Optional): LLVM BOLT — Multi-Variant Shootout (after explicit user confirmation)
 
 1. Re-link the **current champion** with `-Wl,--emit-relocs -Wl,-z,nopack-relative-relocs`, unstripped (`OPTIONS=(!strip)` in makepkg). This is a new binary: measure it against the champion first if in doubt.
-2. Audit the training workload (`bolt-workout-audit.md`).
-3. `~/.agents/skills/deep-code-opt/scripts/bolt_pipeline.sh <relinked binary or .so> <training command...>` — records a **fresh** LBR profile on exactly this binary (checks Build-ID and ≥ 50 000 samples in the target), runs `perf2bolt` and `llvm-bolt` (`--jump-tables=none` for `.so`, `move` for executables), and checks the result loads.
-4. Check `-dyno-stats` (taken branches should drop) and compare `<target>.bolt` with the champion (Rule 2) on a holdout workload, not only the training one.
+2. Audit and run an **active training workload** (`bolt-workout-audit.md`) using the exact lifecycle (`start → connect/feed load → warmup → record LBR → stop`). Run `~/.agents/skills/deep-code-opt/scripts/bolt_pipeline.sh` or `perf record` + `perf2bolt` on this exact binary and pass every Rule 6 audit gate (Build-ID/SHA-256, correlated work counter, non-idle top symbols, `stale <= 5%`, target DSO sample share).
+3. Generate a **matrix of distinct BOLT variants** on the **same fresh `.fdata`** (verify flag support with `llvm-bolt --help`; follow `elf-abi-bolt-pitfalls.md` for jump-tables, default `--jump-tables=none` for `.so` and `move` for executables; never test identical aliases like `hfsort+` alongside `cdsort`; document any variant skipped as unsupported or inapplicable to `.so`):
+   - **`BOLT-nosplit`:** `-reorder-blocks=ext-tsp -reorder-functions=cdsort` (layout only, no function splitting).
+   - **`BOLT-cdsort`:** `BOLT-nosplit` + `-split-functions` (plus `-split-all-cold` when supported; default `-split-strategy`).
+   - **`BOLT-align`:** `BOLT-cdsort` + `-align-blocks` (cache-line alignment of hot blocks).
+   - *(Optional)* **`BOLT-aggr`:** `BOLT-align` + `-icf=1 -peepholes=all` (executables, or `.so` only with functional sanity check for function-pointer identity).
+4. Benchmark **every generated variant** against the non-BOLT champion in **real runtime ABBA/BAAB** (`bench_compare.py --aa-json aa.json`) on a holdout or deterministic workload (pin to P-cores discovered via `lscpu -e` on Intel hybrid CPUs, or a single CCX/CCD on AMD). Use `-dyno-stats` only as diagnostic. Select the winner by primary metric (`WIN` exceeding noise/MAD) + consistency (`paired MAD`) + zero guard regressions.
 
 ---
 
 ## Phase 5: Report, Deploy & Cleanup
 
-1. Report in chat: table Original × Flags × (icx) × AutoFDO × (BOLT) with median ± MAD, delta vs original, verdict and guards; flags actually used; skipped steps and why.
+1. Report in chat a standardized comparison table covering Original / Baseline + every tested compiler and BOLT variant, plus flags actually used and skipped steps:
+   - **Mandatory universal columns:** `Variant`, `Size` (binary size), `Primary Metric` (domain metric such as latency/throughput/`wall_ms` or `cycles/op`, declared before measuring with direction `lower`/`higher`), `Paired Delta % (± paired MAD %)` (`median((B_i - A_i) / |A_i| * 100%)` per `stats-protocol.md`), **Generic PMU** (`IPC` = `instructions/cycles`, `branch-misses` — on Intel hybrid use `cpu_core/.../u` on P-cores; write `n/a` if unsupported or `<not counted>`, never silently substitute), and `Verdict` (`WIN`/`TIE`/`REGRESSION` + Amdahl ceiling note when target DSO share `< 10%`).
+   - **Recommended PMU when exposed by CPU** (record the exact microarchitecture event name without assuming cross-vendor equivalence, or `n/a`): `L1i miss` (e.g., `frontend_retired.l1i_miss` / `L1-icache-load-misses`), `icache stalls` (e.g., `icache_data.stalls` / AMD `ic_fetch_stall`).
+   - **Extensible domain guards** chosen by the agent for the target software/goal (e.g., `p95`/`p99`, `fps`, `wall_ms`, `RSS`, `startup_ms`, `audio_underruns`, functional sanity).
 2. Deploy only after explicit approval (Rule 8). Post-deploy check: installed SHA-256 + loader/service health; do not re-benchmark the installed system.
 3. App bundles with their own copy of the library (e.g. `~/.local/<app>/lib/`): back up the bundled copy before replacing it, same procedure.
 4. Delete `*.perf.data`, `*.fdata`, `*.prof`, `*.profdata` from the work tree (Rule 6).

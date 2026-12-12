@@ -304,10 +304,17 @@ class HighPerformanceSearch:
 
         files_to_check: List[str] = []
         dirs_to_visit = deque([self.base_path])
+        if self.content_pattern and os.path.isfile(self.base_path):
+            dirs_to_visit.clear()
+            path = Path(self.base_path)
+            if (not target_exts or path.suffix[1:].lower() in target_exts) and (
+                not name_re or name_re.search(path.name)
+            ):
+                files_to_check.append(self.base_path)
 
         ignored_dir_names = {".git", ".svn", ".hg", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".vscode"}
 
-        while dirs_to_visit and len(files_to_check) < 10000:
+        while dirs_to_visit:
             current_dir = dirs_to_visit.popleft()
             try:
                 with os.scandir(current_dir) as it:
@@ -364,17 +371,15 @@ class HighPerformanceSearch:
                                         )
                                         if self.max_results and len(results) >= self.max_results:
                                             return results
-                        except OSError:
-                            continue
-            except OSError:
-                continue
+                        except OSError as exc:
+                            print(exc, file=sys.stderr)
+            except OSError as exc:
+                print(exc, file=sys.stderr)
 
         if self.content_pattern and files_to_check:
             def scan_file_content(file_path: str) -> List[SearchResult]:
                 file_results = []
                 try:
-                    if os.path.getsize(file_path) > 10 * 1024 * 1024:
-                        return []
                     with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                         for line_idx, line in enumerate(f, 1):
                             if content_re.search(line):
@@ -387,10 +392,10 @@ class HighPerformanceSearch:
                                         is_dir=False,
                                     )
                                 )
-                                if len(file_results) >= 5:
+                                if self.max_results and len(file_results) >= self.max_results:
                                     break
-                except Exception:
-                    pass
+                except OSError as exc:
+                    print(exc, file=sys.stderr)
                 return file_results
 
             workers = min(32, (os.cpu_count() or 4) * 4)
@@ -405,12 +410,95 @@ class HighPerformanceSearch:
         return results
 
 
+def config_paths(name, home):
+    """Known installation locations only. Preserve each alias and its real target."""
+    if name in ("", ".", "..") or "/" in name or "\\" in name:
+        raise ValueError("Expected a single skill or agent name")
+    roots = [home / folder for folder in (
+        ".agents", ".codex", ".claude", ".gemini", ".gemini/config",
+        ".gemini/antigravity-cli", ".antigravity",
+    )]
+    paths = []
+    for root in roots:
+        for filename in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+            paths.append(root / filename)
+        for ext in (".toml", ".md", ".yaml", ".json"):
+            paths.append(root / "agents" / (name + ext))
+        skill = root / "skills" / name
+        paths.append(skill if skill.is_symlink() else skill / "SKILL.md")
+    paths.extend(home / filename for filename in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"))
+    for path in paths:
+        if path.is_symlink():
+            target = path.resolve(strict=False)
+            yield str(path) + " -> " + str(target) + ("" if target.exists() else " [broken]")
+        elif path.is_file():
+            yield str(path)
+
+
+def search_roots(paths, hidden, content):
+    """Keep the first spelling of an alias. Explicit hidden roots remain searchable."""
+    roots = {}
+    for value in paths:
+        root = Path(value).expanduser().absolute()
+        if not root.is_dir() and not (content and root.is_file()):
+            raise ValueError(f"Search root does not exist or is not a directory: {root}")
+        roots.setdefault(root.resolve(), root)
+    for real, root in roots.items():
+        for parent in real.parents:
+            if parent in roots:
+                parts = real.relative_to(parent).parts
+                if hidden or not any(part.startswith(".") for part in parts):
+                    break
+        else:
+            yield root
+
+
+def search_many(args):
+    started = time.perf_counter()
+    roots = list(search_roots(args.path or ["."], args.hidden, args.content))
+    results, engines, seen = [], [], set()
+    for root in roots:
+        remaining = args.max_results - len(results) if args.max_results else 0
+        searcher = HighPerformanceSearch(
+            base_path=str(root), name_pattern=args.name, extension=args.ext,
+            content_pattern=args.content, case_sensitive=args.case_sensitive,
+            is_regex=args.regex, file_type=args.type, include_hidden=args.hidden,
+            no_ignore=args.no_ignore, max_results=remaining, forced_engine=args.engine)
+        matches, stats = searcher.execute()
+        engines.append(stats.engine)
+        for match in matches:
+            key = (os.path.normcase(os.path.normpath(match.path)), match.line_number)
+            if key not in seen:
+                seen.add(key)
+                results.append(match)
+        if args.max_results and len(results) >= args.max_results:
+            break
+    stats = SearchStats("+".join(dict.fromkeys(engines)),
+                        round((time.perf_counter()-started)*1000, 2), len(results),
+                        os.pathsep.join(map(str,roots)), args.name, args.ext, args.content)
+    return results, stats
+
+
+def metadata(results):
+    grouped = {}
+    for result in results:
+        path = os.path.normpath(result.path)
+        lines = grouped.setdefault(path, [])
+        if result.line_number is not None:
+            lines.append(result.line_number)
+    for path, lines in sorted(grouped.items()):
+        if lines:
+            yield f"{path}:{min(lines)} ({len(lines)} matches)"
+        else:
+            yield path
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="⚡ Fast-Search: High performance file and text search engine using fd, ripgrep (rg), and threaded Python."
     )
     parser.add_argument(
-        "-p", "--path", default=".", help="Root directory to search (default: current directory)"
+        "-p", "--path", action="append", help="Root directory, repeatable (default: current directory)"
     )
     parser.add_argument(
         "-n", "--name", help="Search by literal name substring (or regex with -r)"
@@ -450,29 +538,23 @@ def main():
         "--quiet", "-q", action="store_true", help="Output only paths (one per line)"
     )
 
+    parser.add_argument("--config", metavar="NAME", help="Inspect standard agent, skill and instruction locations")
+    parser.add_argument("--metadata", action="store_true", help="Only paths, first line and hit counts")
     args = parser.parse_args()
-
     if args.max_results < 0:
         parser.error("--max-results must be zero or positive")
-    if not os.path.exists(args.path):
-        parser.error(f"Search root does not exist: {args.path}")
-    searcher = HighPerformanceSearch(
-        base_path=args.path,
-        name_pattern=args.name,
-        extension=args.ext,
-        content_pattern=args.content,
-        case_sensitive=args.case_sensitive,
-        is_regex=args.regex,
-        file_type=args.type,
-        include_hidden=args.hidden,
-        no_ignore=args.no_ignore,
-        max_results=args.max_results,
-        forced_engine=args.engine,
-    )
-
+    if args.metadata and (args.json or args.quiet):
+        parser.error("--metadata conflicts with --json and --quiet")
     try:
-        results, stats = searcher.execute()
-    except (OSError, ValueError, re.error) as exc:
+        if args.config is not None:
+            if any((args.path,args.name,args.ext,args.content,args.json,args.regex,args.type!="any")):
+                parser.error("--config is a standalone lookup")
+            print("Standard locations only:")
+            for line in config_paths(args.config, Path.home()):
+                print(line)
+            return
+        results, stats = search_many(args)
+    except (OSError, ValueError, re.error, RuntimeError) as exc:
         parser.exit(2, f"fast-search: {exc}\n")
 
     if args.stats:
@@ -487,6 +569,12 @@ def main():
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return
 
+    if args.metadata:
+        for line in metadata(results):
+            print(line)
+        if args.max_results and len(results) >= args.max_results:
+            print("Limit reached; use -m 0 for all matches", file=sys.stderr)
+        return
     for result in results:
         if args.quiet or result.line_number is None:
             print(result.path)

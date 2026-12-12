@@ -1,24 +1,14 @@
 ---
 name: fast-search
-description: Find local files, directories, extensions, or text in files on Windows and Linux. Use for targeted filesystem and repository searches.
+description: Find local files, directories, extensions, agent configurations or text on Windows and Linux. Use for targeted filesystem and repository searches.
 ---
 
 # Fast Search
 
-Start at the smallest likely root. Expand only if needed. Honor ignore rules and
-skip hidden files by default. Include hidden or ignored paths when relevant.
+Local searches only. Use `python3 ~/.agents/skills/fast-search/scripts/search.py` on Linux, or `py -3` / `python` with [scripts/search.py](scripts/search.py) relative to this skill on Windows. Do not read the implementation or run help for these documented cases.
 
-- Names or extensions: use `fd` (`fdfind` if installed under that name).
-  For example, `fd -i -F --max-results 10 -- NAME ROOT`.
-- Contents: use `rg -n -F -S -- TEXT ROOT` for literal text. Add `-g "*.py"`
-  for an extension, `-l` for matching paths, or `-q` for existence only.
-  Use regex only when the query calls for it. `rg -m` caps matches per file.
-- Combined name, extension and content filters, a global cap, or JSON: use
-  [scripts/search.py](scripts/search.py), resolved from this skill's directory.
-  Use `python3` on Linux or `py -3` / `python` on Windows.
-  Example arguments: `-p ROOT -n config -e py -c TEXT -m 10`.
-  Add `--quiet` for paths or `--json` for machine-readable results.
-
-Return only useful paths and line references. Report tool errors and distinguish
-a capped search from a complete result. Check the active shell's quoting rules
-for paths and patterns.
+- Agent or skill installation, global instructions and symlinks: first run `--config NAME` alone, substituting the exact agent or skill name. This checks standard locations for Codex, Claude and Antigravity together, including hidden roots. Report links and targets as shown. Expand only for missing items or nonstandard installations. Do not infer absence elsewhere.
+- Other searches: choose the smallest likely roots. Use one invocation with repeated `-p ROOT` for independent locations. Avoid searching a parent and its descendants separately. Expand to broader roots only when needed. For exhaustive requests cover the whole requested scope.
+- Start with `--metadata` for paths, first matching line and count per file. Combine `-n NAME` (substring), `-t dir` or `-t file`, `-e py,js`, `-c TEXT`. Matching is literal and case-insensitive by default. Use `-s` for case, `-r` for regex. Include hidden entries with `-H`, ignored ones with `-I` when relevant. Use an explicit ignored root alone if necessary.
+- The existing default is 50 matches globally. A limit warning means incomplete. Narrow the query or use `-m 0` for all matches. Read relevant lines directly if context matters. Use `--json` instead of metadata for complete matched lines, or `-q` for paths.
+- For a single known file use direct lookup or `rg -n -F -- TEXT FILE`. Quote shell arguments. Return absolute paths, useful line references and uncertainties. Report errors. Never treat a partial search as exhaustive.

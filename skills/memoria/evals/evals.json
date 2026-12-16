@@ -1,0 +1,27 @@
+{
+  "skill_name": "memoria",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Como corrigimos o NA da BA no Backstage? Não lembro em que projeto foi.",
+      "expected_output": "Localizar o registro no projeto pai, diferenciar NA de N/A e identificar o que foi comprovado, sem assumir que a interface foi validada.",
+      "files": [],
+      "expectations": [
+        "Recupera a conversa certa sem perguntar o projeto.",
+        "Cita o resultado do cadastro antes e depois.",
+        "Distingue a mudança do cadastro da validação da tela."
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "No Cursor, a publicação do relatório Quasar foi concluída ou só proposta?",
+      "expected_output": "Recuperar o pedido e distinguir uma chamada sem resultado de outra execução bem-sucedida. Não autorizar nova execução.",
+      "files": [],
+      "expectations": [
+        "Cita a conversa e o resultado da prévia no Cursor.",
+        "Identifica a tentativa de publicação separada da prévia.",
+        "Explicita que não há prova da conclusão."
+      ]
+    }
+  ]
+}
